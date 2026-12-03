@@ -219,6 +219,21 @@ export type AspectRatio = '16:9' | '9:16' | '1:1';
 export type VideoResolution = '720p' | '1080p';
 export type EncoderPreference = 'auto' | 'webcodecs' | 'ffmpeg';
 export type GeminiVoiceId = 'Fenrir' | 'Charon' | 'Kore' | 'Puck' | 'Zephyr';
+export type CommentaryStyleMode = 'shorts' | 'deep';
+
+export interface StoryNarrationSegment {
+  id: string;
+  phase: 'intro' | 'opening' | 'middlegame' | 'tactic' | 'endgame' | 'outro';
+  title: string;
+  startPly: number;
+  endPly: number;
+  text: string;
+  highlightSq?: string;
+  zoomScale?: number;
+  badge?: MoveClassification;
+  audioBase64?: string;
+  audioDurationSec?: number;
+}
 
 export interface VideoSquareHighlight {
   square: string;
@@ -260,8 +275,11 @@ export interface VideoSettings {
   pieceTheme: PieceThemeId;
   backgroundId: BackgroundId;
   customBgDataUrl?: string;
+  musicEnabled?: boolean;
   musicTrack: MusicTrackId;
   musicVolume: number;
+  customMusicDataUrl?: string;
+  customMusicName?: string;
   soundEffects: boolean;
   sfxVolume: number;
   animationSpeed: number;
@@ -302,6 +320,8 @@ export interface VideoSettings {
   voiceoverEnabled?: boolean;
   voiceoverVoice?: GeminiVoiceId;
   voiceoverClips?: Record<number, string>;
+  commentaryStyleMode?: CommentaryStyleMode;
+  storySegments?: StoryNarrationSegment[];
   exportQuality?: 'fast' | 'standard' | 'high';
   cleanFocusMode?: boolean;
   moveAnnotations?: Record<number, VideoMoveAnnotation>;

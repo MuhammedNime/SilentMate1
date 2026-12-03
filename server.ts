@@ -7,7 +7,7 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, Type } from '@google/genai';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -33,6 +33,7 @@ const ALLOWED_GEMINI_VOICES = ['Fenrir', 'Charon', 'Kore', 'Puck', 'Zephyr'] as 
 type AllowedGeminiVoice = (typeof ALLOWED_GEMINI_VOICES)[number];
 
 const ttsClientsCache = new Map<string, GoogleGenAI>();
+const storyClientsCache = new Map<string, GoogleGenAI>();
 let ttsRoundRobinCursor = 0;
 
 function getConfiguredGeminiKeys(): string[] {
@@ -71,6 +72,22 @@ function getTtsClientForKey(apiKey: string): GoogleGenAI {
       },
     });
     ttsClientsCache.set(apiKey, client);
+  }
+  return client;
+}
+
+function getStoryClientForKey(apiKey: string): GoogleGenAI {
+  let client = storyClientsCache.get(apiKey);
+  if (!client) {
+    client = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+    storyClientsCache.set(apiKey, client);
   }
   return client;
 }
@@ -462,6 +479,291 @@ async function startServer() {
       return res.status(502).json({ error: msg });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'TTS generation failed.';
+      return res.status(502).json({ error: msg });
+    }
+  });
+
+  app.options('/api/ai-story', (_req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    return res.sendStatus(204);
+  });
+
+  // Server-side Full-Game Segmented Chess Story & Analysis Generator (gemini-4-hydrogen)
+  app.post('/api/ai-story', async (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    try {
+      const apiKeys = getConfiguredGeminiKeys();
+      if (apiKeys.length === 0) {
+        return res.status(503).json({
+          error: 'GEMINI_API_KEY is not configured in the server environment.',
+        });
+      }
+
+      const lang = req.body?.lang === 'ar' ? 'ar' : 'en';
+      const styleMode = req.body?.styleMode === 'shorts' ? 'shorts' : 'deep';
+      const white = typeof req.body?.white === 'string' ? req.body.white.slice(0, 50) : 'White';
+      const black = typeof req.body?.black === 'string' ? req.body.black.slice(0, 50) : 'Black';
+      const whiteElo = typeof req.body?.whiteElo === 'string' ? req.body.whiteElo : '—';
+      const blackElo = typeof req.body?.blackElo === 'string' ? req.body.blackElo : '—';
+      const opening = typeof req.body?.opening === 'string' ? req.body.opening.slice(0, 90) : 'Chess Game';
+      const eco = typeof req.body?.eco === 'string' ? req.body.eco.slice(0, 12) : '';
+      const result = typeof req.body?.result === 'string' ? req.body.result.slice(0, 12) : '*';
+
+      const rawMoves = Array.isArray(req.body?.moves) ? req.body.moves : [];
+      if (rawMoves.length === 0) {
+        return res.status(400).json({ error: 'Game moves are required to analyze.' });
+      }
+
+      const totalPlies = rawMoves.length;
+      const moveDigest = rawMoves
+        .slice(0, 140)
+        .map((m: Record<string, unknown>) => {
+          const ply = Number(m.ply) || 1;
+          const mn = Number(m.moveNumber) || Math.ceil(ply / 2);
+          const side = m.color === 'b' ? '...' : '.';
+          const san = String(m.san || '');
+          const cls = m.classification ? ` [${String(m.classification)}]` : '';
+          const ev = m.evalText ? ` (${String(m.evalText)})` : '';
+          const flags = [
+            m.isCheckmate ? 'CHECKMATE' : m.isCheck ? 'check' : '',
+            m.captured ? `x${String(m.captured)}` : '',
+            m.to ? `@${String(m.to)}` : '',
+            m.bestMoveSan && m.bestMoveSan !== san ? `best:${String(m.bestMoveSan)}` : '',
+          ]
+            .filter(Boolean)
+            .join(',');
+          const idea = m.tacticalIdea ? ` — ${String(m.tacticalIdea).slice(0, 90)}` : '';
+          return `#${ply} ${mn}${side}${san}${cls}${ev}${flags ? ` {${flags}}` : ''}${idea}`;
+        })
+        .join('\n');
+
+      const minMoveSegs = styleMode === 'shorts' ? 5 : 8;
+      const maxMoveSegs = styleMode === 'shorts' ? 9 : 14;
+      const wordsPerSeg = styleMode === 'shorts' ? '10 to 18 words' : '15 to 28 words';
+
+      const systemInstruction =
+        lang === 'ar'
+          ? `أنت أستاذ كبير ومعلّق شطرنج عربي محترف. مهمتك تقسيم المباراة كاملة إلى فقرات تحليلية متسلسلة ومترابطة تُقرأ صوتياً وتُعرض على الشاشة مع حركة الرقعة.
+قواعد صارمة:
+1. ابدأ بفقرة intro (startPly=0, endPly=0) لتقديم اللاعبين والافتتاح.
+2. قسّم جميع النقلات من 1 إلى ${totalPlies} إلى ${minMoveSegs} إلى ${maxMoveSegs} فقرة متتابعة بدون فجوات أو تداخل (بحيث endPly للفقرة + 1 = startPly للفقرة التالية).
+3. جمّع النقلات الهادئة أو نقلات الافتتاح في فقرة واحدة بنطاق (مثلاً 1 إلى 6)، وأفرد للنقلات الحاسمة (التضحية، الخطأ الكارثي، النقلة العبقرية، الكش الحاسم) فقرة مستقلة بنقلة واحدة (startPly = endPly) تشرح الفكرة التكتيكية وماذا كان الرد الأفضل.
+4. اختم بفقرة outro (startPly=${totalPlies + 1}, endPly=${totalPlies + 1}) تلخص حسم المباراة والنتيجة (${result}).
+5. اجعل طول كل فقرة ${wordsPerSeg} باللغة العربية الفصحى الواضحة والحماسية والسهلة للنطق بدون رموز غريبة أو أقواس.`
+          : `You are a Grandmaster chess broadcaster. Divide the entire game into cohesive, sequential narration segments designed to be spoken aloud and displayed in sync with the board.
+Strict rules:
+1. Start with an 'intro' segment (startPly=0, endPly=0) introducing the players and opening.
+2. Partition ALL moves from ply 1 to ${totalPlies} into ${minMoveSegs} to ${maxMoveSegs} contiguous, non-overlapping move segments (next.startPly === prev.endPly + 1).
+3. Group calm opening/buildup sequences into multi-move ranges (e.g. 1..6), while isolating critical turning points (sacrifices, blunders, brilliant moves, checkmates) into single-ply segments (startPly === endPly) explaining why it matters and the best idea.
+4. End with an 'outro' segment (startPly=${totalPlies + 1}, endPly=${totalPlies + 1}) summarizing the decisive finish and result (${result}).
+5. Keep each segment ${wordsPerSeg}, natural for spoken commentary with zero markdown or cryptic notation.`;
+
+      const userPrompt = `Match: ${white} (${whiteElo}) vs ${black} (${blackElo})
+Opening: ${eco} ${opening}
+Result: ${result}
+Total Plies: ${totalPlies}
+
+Move Timeline:
+${moveDigest}`;
+
+      const startOffset = ttsRoundRobinCursor % apiKeys.length;
+      ttsRoundRobinCursor = (ttsRoundRobinCursor + 1) % 1_000_000;
+
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt < apiKeys.length; attempt++) {
+        const key = apiKeys[(startOffset + attempt) % apiKeys.length];
+        const ai = getStoryClientForKey(key);
+        try {
+          const response = await ai.models.generateContent({
+            model: 'gemini-4-hydrogen',
+            contents: userPrompt,
+            config: {
+              systemInstruction,
+              responseMimeType: 'application/json',
+              responseSchema: {
+                type: Type.OBJECT,
+                properties: {
+                  segments: {
+                    type: Type.ARRAY,
+                    items: {
+                      type: Type.OBJECT,
+                      properties: {
+                        phase: {
+                          type: Type.STRING,
+                          description: "One of: intro, opening, middlegame, tactic, endgame, outro",
+                        },
+                        title: {
+                          type: Type.STRING,
+                          description: 'Short 2-5 word segment title',
+                        },
+                        startPly: { type: Type.INTEGER },
+                        endPly: { type: Type.INTEGER },
+                        text: {
+                          type: Type.STRING,
+                          description: 'Spoken commentary & on-screen analysis text',
+                        },
+                        highlightSq: {
+                          type: Type.STRING,
+                          description: 'Optional target chess square like e4 or h7',
+                        },
+                      },
+                      required: ['phase', 'title', 'startPly', 'endPly', 'text'],
+                    },
+                  },
+                },
+                required: ['segments'],
+              },
+            },
+          });
+
+          const rawJson = (response.text ?? '{}').trim();
+          const parsed = JSON.parse(rawJson) as {
+            segments?: Array<{
+              phase?: string;
+              title?: string;
+              startPly?: number;
+              endPly?: number;
+              text?: string;
+              highlightSq?: string;
+            }>;
+          };
+
+          const rawList = Array.isArray(parsed.segments) ? parsed.segments : [];
+          if (rawList.length === 0) {
+            lastErr = new Error('Gemini returned empty story segments.');
+            continue;
+          }
+
+          // Normalize strictly so intro (0), contiguous moves (1..totalPlies), and outro (totalPlies+1) never overlap
+          const allowedPhases = new Set(['intro', 'opening', 'middlegame', 'tactic', 'endgame', 'outro']);
+          const introRaw = rawList.find((s) => s.phase === 'intro' || Number(s.startPly) === 0);
+          const outroRaw = rawList.find(
+            (s) => s.phase === 'outro' || Number(s.startPly) > totalPlies
+          );
+          const middleRaw = rawList
+            .filter(
+              (s) =>
+                s !== introRaw &&
+                s !== outroRaw &&
+                Number(s.endPly) >= 1 &&
+                Number(s.startPly) <= totalPlies
+            )
+            .sort((a, b) => Number(a.startPly) - Number(b.startPly));
+
+          const normalized: Array<{
+            id: string;
+            phase: 'intro' | 'opening' | 'middlegame' | 'tactic' | 'endgame' | 'outro';
+            title: string;
+            startPly: number;
+            endPly: number;
+            text: string;
+            highlightSq?: string;
+          }> = [];
+
+          normalized.push({
+            id: 'seg_intro',
+            phase: 'intro',
+            title:
+              introRaw?.title?.trim() ||
+              (lang === 'ar' ? 'تقديم المواجهة' : 'Match Introduction'),
+            startPly: 0,
+            endPly: 0,
+            text:
+              introRaw?.text?.trim() ||
+              (lang === 'ar'
+                ? `مواجهة مثيرة بين ${white} و${black} في ${opening}.`
+                : `An exciting clash between ${white} and ${black} featuring the ${opening}.`),
+          });
+
+          let nextPly = 1;
+          for (let idx = 0; idx < middleRaw.length; idx++) {
+            if (nextPly > totalPlies) break;
+            const item = middleRaw[idx];
+            const isLastMiddle = idx === middleRaw.length - 1;
+            const rawEnd = Math.max(nextPly, Math.min(totalPlies, Number(item.endPly) || nextPly));
+            const endPly = isLastMiddle ? totalPlies : rawEnd;
+            const phaseCandidate = String(item.phase || 'middlegame');
+            const phase = (
+              allowedPhases.has(phaseCandidate) && phaseCandidate !== 'intro' && phaseCandidate !== 'outro'
+                ? phaseCandidate
+                : nextPly <= 10
+                ? 'opening'
+                : nextPly >= Math.max(12, totalPlies - 10)
+                ? 'endgame'
+                : 'middlegame'
+            ) as 'opening' | 'middlegame' | 'tactic' | 'endgame';
+
+            const sq =
+              typeof item.highlightSq === 'string' && /^[a-h][1-8]$/.test(item.highlightSq.trim())
+                ? item.highlightSq.trim()
+                : undefined;
+
+            normalized.push({
+              id: `seg_m_${nextPly}_${endPly}`,
+              phase,
+              title:
+                item.title?.trim() ||
+                (nextPly === endPly
+                  ? lang === 'ar'
+                    ? `نقلة ${Math.ceil(nextPly / 2)}`
+                    : `Move ${Math.ceil(nextPly / 2)}`
+                  : lang === 'ar'
+                  ? `النقلات ${nextPly}–${endPly}`
+                  : `Plies ${nextPly}–${endPly}`),
+              startPly: nextPly,
+              endPly,
+              text: String(item.text || '').trim(),
+              highlightSq: sq,
+            });
+            nextPly = endPly + 1;
+          }
+
+          if (nextPly <= totalPlies) {
+            normalized.push({
+              id: `seg_m_${nextPly}_${totalPlies}`,
+              phase: 'endgame',
+              title: lang === 'ar' ? 'الحسم والنهاية' : 'Decisive Finish',
+              startPly: nextPly,
+              endPly: totalPlies,
+              text:
+                lang === 'ar'
+                  ? `تتصاعد الأحداث في المراحل الأخيرة نحو حسم المواجهة بنتيجة ${result}.`
+                  : `The final phase unfolds decisively toward the ${result} result.`,
+            });
+          }
+
+          normalized.push({
+            id: 'seg_outro',
+            phase: 'outro',
+            title: outroRaw?.title?.trim() || (lang === 'ar' ? 'خاتمة المباراة' : 'Game Summary'),
+            startPly: totalPlies + 1,
+            endPly: totalPlies + 1,
+            text:
+              outroRaw?.text?.trim() ||
+              (lang === 'ar'
+                ? `انتهت المباراة بنتيجة ${result} بعد صراع تكتيكي رائع.`
+                : `The game concludes at ${result} after an instructive tactical battle.`),
+          });
+
+          return res.json({
+            segments: normalized.filter((s) => s.text.length > 0),
+          });
+        } catch (err) {
+          lastErr = err;
+          const errMsg = err instanceof Error ? err.message : String(err);
+          const shouldRetryNext =
+            /429|401|403|quota|exhausted|rate|limit|key|permission/i.test(errMsg) ||
+            attempt < apiKeys.length - 1;
+          if (!shouldRetryNext) break;
+        }
+      }
+
+      const msg = lastErr instanceof Error ? lastErr.message : 'AI story analysis failed.';
+      return res.status(502).json({ error: msg });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'AI story analysis failed.';
       return res.status(502).json({ error: msg });
     }
   });

@@ -625,6 +625,7 @@ export function createSettingsFromTemplate(
     boardTheme: tpl.boardTheme,
     pieceTheme: tpl.pieceTheme,
     backgroundId: tpl.backgroundId,
+    musicEnabled: tpl.musicTrack !== 'none',
     musicTrack: tpl.musicTrack,
     musicVolume: 0.35,
     soundEffects: true,
@@ -668,6 +669,7 @@ export function createSettingsFromTemplate(
     showHeartbeatMeter: false,
     showAttackHeatmap: false,
     voiceoverVoice: 'Fenrir',
+    commentaryStyleMode: 'deep',
     moveAnnotations: {},
     ...overrides,
   };

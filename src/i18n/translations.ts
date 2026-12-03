@@ -75,6 +75,11 @@ export interface Translations {
     background: string;
     musicTrack: string;
     musicVolume: string;
+    musicOptionalTitle: string;
+    musicToggleOn: string;
+    musicToggleOff: string;
+    musicUploadCustom: string;
+    musicRemoveCustom: string;
     soundEffects: string;
     sfxVolume: string;
     animationSpeed: string;
@@ -156,6 +161,16 @@ export interface Translations {
     voiceoverSelectSpeaker: string;
     voiceoverPreviewBtn: string;
     voiceoverClearClips: string;
+    aiStoryTitle: string;
+    aiStoryDesc: string;
+    aiStoryModeShorts: string;
+    aiStoryModeDeep: string;
+    aiStoryAnalyzeBtn: string;
+    aiStoryAnalyzing: string;
+    aiStorySyncVoiceBtn: string;
+    aiStoryClearBtn: string;
+    aiStorySegmentsCount: string;
+    aiStoryPlaySeg: string;
     brandPresetsTitle: string;
     savePreset: string;
     presetNamePlaceholder: string;
@@ -346,6 +361,11 @@ export const TRANSLATIONS: Record<Language, Translations> = {
       background: 'Studio Background',
       musicTrack: 'Music Track',
       musicVolume: 'Music Volume',
+      musicOptionalTitle: 'Background Music (Optional)',
+      musicToggleOn: 'Music On',
+      musicToggleOff: 'No Music (Muted)',
+      musicUploadCustom: 'Upload Your Own MP3 / Audio',
+      musicRemoveCustom: 'Use Built-in Track',
       soundEffects: 'Synchronized Sound Effects',
       sfxVolume: 'SFX Volume',
       animationSpeed: 'Animation Speed',
@@ -427,6 +447,16 @@ export const TRANSLATIONS: Record<Language, Translations> = {
       voiceoverSelectSpeaker: 'Choose Gemini Speaker Persona',
       voiceoverPreviewBtn: 'Sample',
       voiceoverClearClips: 'Clear Clips',
+      aiStoryTitle: 'Full-Game AI Story & Exact Audio Sync',
+      aiStoryDesc: 'Splits the entire game into sequential scenes (Intro, Openings, Critical Tactics, Outro) and locks move pacing to every spoken sentence.',
+      aiStoryModeShorts: 'Fast Shorts',
+      aiStoryModeDeep: 'Deep Analysis',
+      aiStoryAnalyzeBtn: 'Analyze & Segment Full Game',
+      aiStoryAnalyzing: 'Analyzing...',
+      aiStorySyncVoiceBtn: 'Generate Full Synced Voiceover',
+      aiStoryClearBtn: 'Clear Story',
+      aiStorySegmentsCount: 'scenes',
+      aiStoryPlaySeg: 'Play',
       brandPresetsTitle: 'Channel Brand Presets',
       savePreset: 'Save Preset',
       presetNamePlaceholder: 'e.g. My Gold Channel Style',
@@ -615,6 +645,11 @@ export const TRANSLATIONS: Record<Language, Translations> = {
       background: 'خلفية الاستوديو',
       musicTrack: 'الموسيقى الخلفية',
       musicVolume: 'مستوى الموسيقى',
+      musicOptionalTitle: 'موسيقى الخلفية (اختيارية)',
+      musicToggleOn: 'موسيقى مفعّلة',
+      musicToggleOff: 'بدون موسيقى',
+      musicUploadCustom: 'رفع ملف موسيقى من جهازك (MP3)',
+      musicRemoveCustom: 'الرجوع للموسيقى الجاهزة',
       soundEffects: 'المؤثرات الصوتية المتزامنة',
       sfxVolume: 'مستوى المؤثرات',
       animationSpeed: 'سرعة الحركة',
@@ -696,6 +731,16 @@ export const TRANSLATIONS: Record<Language, Translations> = {
       voiceoverSelectSpeaker: 'اختر شخصية المعلّق الصوتي',
       voiceoverPreviewBtn: 'معاينة',
       voiceoverClearClips: 'مسح المقاطع',
+      aiStoryTitle: 'تحليل المباراة الكامل وتقسيم القصة صوتياً',
+      aiStoryDesc: 'يقسم الذكاء الاصطناعي المباراة كاملة (مقدمة، افتتاح، لقطات حاسمة، خاتمة) ويضبط سرعة النقلات تلقائياً مع طول كل مقطع صوتي.',
+      aiStoryModeShorts: 'سريع للشورتس',
+      aiStoryModeDeep: 'تحليل معمّق ومفصّل',
+      aiStoryAnalyzeBtn: 'تحليل وتقسيم المباراة كاملة',
+      aiStoryAnalyzing: 'جاري التحليل...',
+      aiStorySyncVoiceBtn: 'توليد الصوت الكامل المتزامن',
+      aiStoryClearBtn: 'مسح القصة',
+      aiStorySegmentsCount: 'فقرة',
+      aiStoryPlaySeg: 'تشغيل',
       brandPresetsTitle: 'قوالب هوية قناتك المحفوظة',
       savePreset: 'حفظ الهوية',
       presetNamePlaceholder: 'مثال: هوية قناتي الذهبية',

@@ -15,6 +15,7 @@ import {
   Layers,
   Link as LinkIcon,
   Mic,
+  Music,
   Pause,
   Play,
   Plus,
@@ -27,6 +28,7 @@ import {
   Trash2,
   Upload,
   Volume2,
+  VolumeX,
   Wand2,
 } from 'lucide-react';
 import { CURATED_GAMES } from '../data/masterGames';
@@ -49,9 +51,17 @@ import {
   triggerHaptic,
 } from '../services/androidNativeService';
 import {
+  generateAiStoryScript,
+  measureAudioDurationSec,
+} from '../services/aiStoryService';
+import {
   playLiveAudioTest,
   playLiveMoveSound,
   playVoiceoverClipBase64,
+  startLiveBackgroundMusic,
+  stopLiveBackgroundMusic,
+  stopLiveVoiceover,
+  updateLiveBackgroundMusicMix,
 } from '../services/audioMixerService';
 import {
   autoDirectPlaylistItems,
@@ -77,12 +87,14 @@ import type {
   AppSettings,
   ArrowColor,
   BrandPreset,
+  CommentaryStyleMode,
   GeminiVoiceId,
   Language,
   MoveClassification,
   ParsedGame,
   PlaylistGameItem,
   RenderProgress,
+  StoryNarrationSegment,
   VideoMoveAnnotation,
   VideoProject,
   VideoSettings,
@@ -155,8 +167,12 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
   const [newHighlightSq, setNewHighlightSq] = useState<string>('e4');
   const [newHighlightColor, setNewHighlightColor] = useState<VideoSquareHighlight['color']>('gold');
 
-  // Auto-Director, Voiceover, Presets & Thumbnail state
+  // Auto-Director, AI Story, Voiceover, Presets & Thumbnail state
   const [autoDirecting, setAutoDirecting] = useState(false);
+  const [analyzingStory, setAnalyzingStory] = useState(false);
+  const [storyProgress, setStoryProgress] = useState('');
+  const [storyError, setStoryError] = useState<string | null>(null);
+  const [playingSegmentId, setPlayingSegmentId] = useState<string | null>(null);
   const [generatingVoice, setGeneratingVoice] = useState(false);
   const [previewingVoiceId, setPreviewingVoiceId] = useState<GeminiVoiceId | null>(null);
   const [voiceProgress, setVoiceProgress] = useState('');
@@ -248,9 +264,38 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
     renderVideoFrame(ctx, previewDims.width, previewDims.height, currentTime, game, settings, assets);
   }, [currentTime, game, settings, assets, previewDims]);
 
-  // Live playback animation loop synced with dynamic moveSlots (incl. puzzle freeze & voiceover)
+  // Real-time background music during Live Preview (synced with toggle, custom MP3, and volume)
+  const effectiveMusicOn = settings.musicEnabled !== false && settings.musicTrack !== 'none';
+  useEffect(() => {
+    if (!isPlaying || !effectiveMusicOn) {
+      stopLiveBackgroundMusic();
+      return;
+    }
+    startLiveBackgroundMusic(
+      settings.musicTrack,
+      settings.musicVolume,
+      effectiveMusicOn,
+      settings.customMusicDataUrl,
+      currentTime
+    );
+    return () => {
+      stopLiveBackgroundMusic();
+    };
+    // Re-sync live music stream only when play toggles or user changes track/file/toggle; volume ducks cleanly via ref/effect below
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isPlaying, effectiveMusicOn, settings.musicTrack, settings.customMusicDataUrl]);
+
   useEffect(() => {
     if (!isPlaying) return;
+    updateLiveBackgroundMusicMix(settings.musicVolume, effectiveMusicOn, false);
+  }, [isPlaying, settings.musicVolume, effectiveMusicOn]);
+
+  // Live playback animation loop synced with dynamic moveSlots & AI storyAnchors
+  useEffect(() => {
+    if (!isPlaying) {
+      stopLiveVoiceover();
+      return;
+    }
     let rafId = 0;
     let lastTs = performance.now();
 
@@ -259,6 +304,29 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
       lastTs = now;
       setCurrentTime((prev) => {
         const next = prev + dt;
+
+        // Check synchronized AI Story Narration Anchors across Intro + Moves + Outro
+        let triggeredAnchorAudio = false;
+        let isVoiceSpeakingNow = false;
+        if (settings.voiceoverEnabled && timeline.storyAnchors.length > 0 && next >= timeline.hookEnd) {
+          for (let a = 0; a < timeline.storyAnchors.length; a++) {
+            const anchor = timeline.storyAnchors[a];
+            if (next >= anchor.startSec && next < anchor.endSec) {
+              if (anchor.audioBase64) {
+                triggeredAnchorAudio = true;
+                isVoiceSpeakingNow =
+                  next <= anchor.startSec + (anchor.audioDurationSec || anchor.endSec - anchor.startSec);
+                const anchorKey = `story_${anchor.segmentId}`;
+                if (lastVoiceMoveIdxRef.current !== anchorKey) {
+                  lastVoiceMoveIdxRef.current = anchorKey;
+                  playVoiceoverClipBase64(anchor.audioBase64);
+                }
+              }
+              break;
+            }
+          }
+        }
+
         if (next >= timeline.introEnd && next < timeline.movesEnd) {
           for (let i = 0; i < timeline.moveSlots.length; i++) {
             const slot = timeline.moveSlots[i];
@@ -275,21 +343,31 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
                 }
               }
               if (
+                !triggeredAnchorAudio &&
                 slot.chapterIndex === 0 &&
                 settings.voiceoverEnabled &&
                 settings.voiceoverClips?.[slot.ply] &&
-                next >= slot.moveBeginSec &&
-                lastVoiceMoveIdxRef.current !== slotKey
+                next >= slot.moveBeginSec
               ) {
-                lastVoiceMoveIdxRef.current = slotKey;
-                playVoiceoverClipBase64(settings.voiceoverClips[slot.ply]);
+                isVoiceSpeakingNow = true;
+                if (lastVoiceMoveIdxRef.current !== slotKey) {
+                  lastVoiceMoveIdxRef.current = slotKey;
+                  playVoiceoverClipBase64(settings.voiceoverClips[slot.ply]);
+                }
               }
               break;
             }
           }
         }
+
+        if (effectiveMusicOn) {
+          updateLiveBackgroundMusicMix(settings.musicVolume, true, isVoiceSpeakingNow);
+        }
+
         if (next >= timeline.totalDuration) {
           setIsPlaying(false);
+          stopLiveVoiceover();
+          stopLiveBackgroundMusic();
           lastSoundMoveIdxRef.current = '';
           lastVoiceMoveIdxRef.current = '';
           return timeline.totalDuration;
@@ -300,7 +378,10 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
     };
 
     rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
+    return () => {
+      cancelAnimationFrame(rafId);
+      stopLiveVoiceover();
+    };
   }, [
     isPlaying,
     timeline,
@@ -309,6 +390,9 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
     settings.sfxVolume,
     settings.voiceoverEnabled,
     settings.voiceoverClips,
+    settings.storySegments,
+    settings.musicVolume,
+    effectiveMusicOn,
   ]);
 
   const applyTemplate = (templateId: VideoTemplateId) => {
@@ -332,6 +416,13 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
       whiteAvatarUrl: settings.whiteAvatarUrl,
       blackAvatarUrl: settings.blackAvatarUrl,
       customBgDataUrl: settings.customBgDataUrl,
+      musicEnabled: settings.musicEnabled,
+      musicVolume: settings.musicVolume,
+      customMusicDataUrl: settings.customMusicDataUrl,
+      customMusicName: settings.customMusicName,
+      ...(settings.musicEnabled === false || settings.customMusicDataUrl
+        ? { musicTrack: settings.musicTrack }
+        : {}),
       logoDataUrl: settings.logoDataUrl,
       logoMode: settings.logoMode,
       logoOpacity: settings.logoOpacity,
@@ -347,7 +438,10 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
       puzzleCountdownSec: settings.puzzleCountdownSec,
       puzzlePrompt: settings.puzzlePrompt,
       voiceoverEnabled: settings.voiceoverEnabled,
+      voiceoverVoice: settings.voiceoverVoice,
       voiceoverClips: settings.voiceoverClips,
+      commentaryStyleMode: settings.commentaryStyleMode,
+      storySegments: settings.storySegments,
       exportQuality: settings.exportQuality,
       cleanFocusMode: settings.cleanFocusMode,
       playlist: settings.playlist,
@@ -362,6 +456,32 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
       showAttackHeatmap: settings.showAttackHeatmap,
     });
     onSettingsChange(next);
+  };
+
+  const handleCustomMusicUpload = (file: File) => {
+    if (file.size > 18 * 1024 * 1024) {
+      setVoiceError(
+        lang === 'ar'
+          ? 'حجم الملف الصوتي كبير جداً (الحد الأقصى 18 ميجابايت).'
+          : 'Audio file is too large (max 18 MB).'
+      );
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+      if (!dataUrl) return;
+      const nextTrack = settings.musicTrack === 'none' ? 'cinematic_tension' : settings.musicTrack;
+      onSettingsChange({
+        ...settings,
+        musicEnabled: true,
+        musicTrack: nextTrack,
+        customMusicDataUrl: dataUrl,
+        customMusicName: file.name,
+      });
+      playLiveAudioTest(nextTrack, settings.musicVolume, settings.sfxVolume, false, true, dataUrl);
+    };
+    reader.readAsDataURL(file);
   };
 
   const handleImageUpload = (
@@ -500,96 +620,212 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
     }
   };
 
-  const handleGenerateVoiceovers = async () => {
-    if (generatingVoice || game.moves.length === 0) return;
-    setGeneratingVoice(true);
+  const runFullStoryScriptAnalysis = async (
+    styleOverride?: CommentaryStyleMode
+  ): Promise<{ segments: StoryNarrationSegment[]; nextAnnotations: Record<number, VideoMoveAnnotation> } | null> => {
+    if (game.moves.length === 0) return null;
+    setAnalyzingStory(true);
+    setStoryError(null);
     setVoiceError(null);
 
-    const anns = settings.moveAnnotations || {};
-    const targets: Array<{ ply: number; text: string }> = [];
-    for (const m of game.moves) {
-      const cap = anns[m.ply]?.caption?.trim();
-      if (cap) {
-        targets.push({ ply: m.ply, text: cap });
+    try {
+      let workingGame = game;
+      const hasAnalyzed = game.moves.some((m) => Boolean(m.analysis));
+      if (!hasAnalyzed) {
+        const engine = new StockfishEngine();
+        try {
+          const analyzed = await analyzeFullGameWithStockfish(
+            engine,
+            game.moves,
+            game.initialFen,
+            Math.min(8, appSettings.stockfishDepth),
+            (ply, total, updatedMoves) => {
+              const pct = Math.round((ply / Math.max(1, total)) * 100);
+              setStoryProgress(`Stockfish ${pct}%`);
+              workingGame = { ...game, moves: updatedMoves };
+              onGameChange(workingGame);
+            }
+          );
+          workingGame = { ...game, moves: analyzed };
+          onGameChange(workingGame);
+        } finally {
+          engine.terminate();
+        }
       }
+
+      setStoryProgress(lang === 'ar' ? 'تحليل وتقسيم جميني AI...' : 'Gemini AI segmenting...');
+      const styleMode: CommentaryStyleMode = styleOverride || settings.commentaryStyleMode || 'deep';
+      const segments = await generateAiStoryScript(workingGame, settings, lang, styleMode);
+
+      const nextAnnotations: Record<number, VideoMoveAnnotation> = {
+        ...(settings.moveAnnotations || {}),
+      };
+      for (const seg of segments) {
+        if (seg.startPly >= 1 && seg.startPly === seg.endPly) {
+          const existing = nextAnnotations[seg.startPly] || {};
+          nextAnnotations[seg.startPly] = {
+            ...existing,
+            badge: existing.badge ?? seg.badge,
+            zoomScale: existing.zoomScale ?? (seg.zoomScale && seg.zoomScale > 1 ? seg.zoomScale : undefined),
+            highlights:
+              existing.highlights && existing.highlights.length > 0
+                ? existing.highlights
+                : seg.highlightSq
+                ? [{ square: seg.highlightSq, color: seg.badge === 'blunder' ? 'red' : 'gold' }]
+                : existing.highlights,
+          };
+        }
+      }
+
+      onSettingsChange({
+        ...settings,
+        commentaryStyleMode: styleMode,
+        storySegments: segments,
+        moveAnnotations: nextAnnotations,
+      });
+      setIsPlaying(false);
+      setCurrentTime(0);
+      lastVoiceMoveIdxRef.current = '';
+      triggerHaptic('tap').catch(() => {});
+      return { segments, nextAnnotations };
+    } catch (err) {
+      setStoryError(err instanceof Error ? err.message : 'AI story analysis failed');
+      return null;
+    } finally {
+      setAnalyzingStory(false);
+      setStoryProgress('');
     }
-    if (targets.length === 0) {
-      // Fall back to generating Auto-Director first or key tactical/final moves
-      const plan = generateAutoDirectorPlan(game, lang, settings);
-      for (const [plyStr, ann] of Object.entries(plan.annotations)) {
-        if (ann.caption) targets.push({ ply: Number(plyStr), text: ann.caption });
-      }
-      if (Object.keys(plan.annotations).length > 0) {
-        onSettingsChange({ ...settings, moveAnnotations: plan.annotations });
-      }
+  };
+
+  const handleGenerateVoiceovers = async () => {
+    if (generatingVoice || analyzingStory || game.moves.length === 0) return;
+    setVoiceError(null);
+    setStoryError(null);
+
+    let activeSegments = settings.storySegments ? [...settings.storySegments] : [];
+    let latestAnnotations = settings.moveAnnotations || {};
+
+    if (activeSegments.length === 0) {
+      const analyzed = await runFullStoryScriptAnalysis();
+      if (!analyzed) return;
+      activeSegments = [...analyzed.segments];
+      latestAnnotations = analyzed.nextAnnotations;
     }
 
-    if (targets.length === 0) {
-      const interesting = game.moves.filter(
-        (m, idx) =>
-          idx === 0 ||
-          Boolean(m.captured) ||
-          Boolean(m.isCheck) ||
-          Boolean(m.isCheckmate) ||
-          idx === game.moves.length - 1
-      );
-      const fallbackMoves = (interesting.length > 0 ? interesting : game.moves).slice(0, 6);
-      for (const m of fallbackMoves) {
-        const who = m.color === 'w' ? (lang === 'ar' ? 'الأبيض' : 'White') : lang === 'ar' ? 'الأسود' : 'Black';
-        const line = m.isCheckmate
-          ? lang === 'ar'
-            ? `كش مات! ${who} يحسم المباراة بنقلة ${m.san}`
-            : `Checkmate! ${who} wins with ${m.san}`
-          : m.isCheck
-          ? lang === 'ar'
-            ? `كش ملك من ${who} بالنقلة ${m.san}`
-            : `${who} plays ${m.san} with check`
-          : m.captured
-          ? lang === 'ar'
-            ? `${who} يأسر بالنقلة ${m.san}`
-            : `${who} captures with ${m.san}`
-          : lang === 'ar'
-          ? `${who} يلعب ${m.san}`
-          : `${who} plays ${m.san}`;
-        targets.push({ ply: m.ply, text: line });
-      }
-    }
-
+    setGeneratingVoice(true);
     const selectedPersona = getGeminiVoicePersona(settings.voiceoverVoice, lang);
     const voiceStyle = lang === 'ar' ? selectedPersona.styleAr : selectedPersona.styleEn;
-    const capped = targets.slice(0, 6);
-    const clips: Record<number, string> = { ...(settings.voiceoverClips || {}) };
+    const updatedSegments = activeSegments.map((s) => ({ ...s }));
+
     try {
-      let firstGeneratedB64: string | null = null;
+      let firstAudioB64: string | null = null;
       let latestSource: 'gemini-tts' | 'android-tts' | null = null;
-      for (let i = 0; i < capped.length; i++) {
-        const item = capped[i];
-        setVoiceProgress(`${i + 1} / ${capped.length}`);
-        const { audioBase64, source } = await synthesizeSpeechClip(item.text, lang, {
+
+      for (let i = 0; i < updatedSegments.length; i++) {
+        const seg = updatedSegments[i];
+        if (!seg.text.trim()) continue;
+        setVoiceProgress(`${i + 1} / ${updatedSegments.length}`);
+        const { audioBase64, source } = await synthesizeSpeechClip(seg.text, lang, {
           voiceName: selectedPersona.id,
           style: voiceStyle,
         });
-        clips[item.ply] = audioBase64;
+        const durationSec = await measureAudioDurationSec(audioBase64);
+        updatedSegments[i] = {
+          ...seg,
+          audioBase64,
+          audioDurationSec: Number(durationSec.toFixed(2)),
+        };
         latestSource = source;
-        if (!firstGeneratedB64) firstGeneratedB64 = audioBase64;
+        if (!firstAudioB64) firstAudioB64 = audioBase64;
       }
+
       setVoiceEngineUsed(latestSource);
       onSettingsChange({
         ...settings,
+        moveAnnotations: latestAnnotations,
         voiceoverVoice: selectedPersona.id,
         voiceoverEnabled: true,
-        voiceoverClips: clips,
+        storySegments: updatedSegments,
       });
+      setIsPlaying(false);
+      setCurrentTime(0);
+      lastVoiceMoveIdxRef.current = '';
       triggerHaptic('success').catch(() => {});
-      if (firstGeneratedB64) {
-        playVoiceoverClipBase64(firstGeneratedB64);
+      if (firstAudioB64) {
+        playVoiceoverClipBase64(firstAudioB64);
       }
     } catch (err) {
+      // Preserve any already-generated segments on partial failure
+      if (updatedSegments.some((s) => Boolean(s.audioBase64))) {
+        onSettingsChange({
+          ...settings,
+          moveAnnotations: latestAnnotations,
+          voiceoverVoice: selectedPersona.id,
+          voiceoverEnabled: true,
+          storySegments: updatedSegments,
+        });
+      }
       setVoiceError(err instanceof Error ? err.message : 'TTS failed');
     } finally {
       setGeneratingVoice(false);
       setVoiceProgress('');
     }
+  };
+
+  const handlePlayOrSynthesizeSegment = async (seg: StoryNarrationSegment) => {
+    if (playingSegmentId || generatingVoice || analyzingStory) return;
+    setVoiceError(null);
+    setPlayingSegmentId(seg.id);
+    try {
+      let audioToPlay = seg.audioBase64;
+      if (!audioToPlay) {
+        const selectedPersona = getGeminiVoicePersona(settings.voiceoverVoice, lang);
+        const voiceStyle = lang === 'ar' ? selectedPersona.styleAr : selectedPersona.styleEn;
+        const { audioBase64, source } = await synthesizeSpeechClip(seg.text, lang, {
+          voiceName: selectedPersona.id,
+          style: voiceStyle,
+        });
+        const durationSec = await measureAudioDurationSec(audioBase64);
+        audioToPlay = audioBase64;
+        setVoiceEngineUsed(source);
+
+        const nextSegs = (settings.storySegments || []).map((item) =>
+          item.id === seg.id
+            ? { ...item, audioBase64, audioDurationSec: Number(durationSec.toFixed(2)) }
+            : item
+        );
+        onSettingsChange({
+          ...settings,
+          voiceoverVoice: selectedPersona.id,
+          voiceoverEnabled: true,
+          storySegments: nextSegs,
+        });
+      }
+      const anchor = timeline.storyAnchors.find((a) => a.segmentId === seg.id);
+      if (anchor) {
+        setIsPlaying(false);
+        setCurrentTime(Math.min(anchor.endSec - 0.05, anchor.startSec + 0.05));
+      }
+      if (audioToPlay) {
+        playVoiceoverClipBase64(audioToPlay);
+      }
+    } catch (err) {
+      setVoiceError(err instanceof Error ? err.message : 'Segment playback failed');
+    } finally {
+      setPlayingSegmentId(null);
+    }
+  };
+
+  const handleUpdateStorySegmentText = (segId: string, newText: string) => {
+    const nextSegs = (settings.storySegments || []).map((item) =>
+      item.id === segId
+        ? { ...item, text: newText, audioBase64: undefined, audioDurationSec: undefined }
+        : item
+    );
+    onSettingsChange({
+      ...settings,
+      storySegments: nextSegs,
+    });
   };
 
   const handlePreviewGeminiVoice = async (voiceId: GeminiVoiceId) => {
@@ -686,8 +922,11 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
         pieceTheme: settings.pieceTheme,
         backgroundId: settings.backgroundId,
         customBgDataUrl: settings.customBgDataUrl,
+        musicEnabled: settings.musicEnabled,
         musicTrack: settings.musicTrack,
         musicVolume: settings.musicVolume,
+        customMusicDataUrl: settings.customMusicDataUrl,
+        customMusicName: settings.customMusicName,
         sfxVolume: settings.sfxVolume,
         channelWatermark: settings.channelWatermark,
         logoDataUrl: settings.logoDataUrl,
@@ -699,6 +938,8 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
         captionBgStyle: settings.captionBgStyle,
         exportQuality: settings.exportQuality,
         cleanFocusMode: settings.cleanFocusMode,
+        voiceoverVoice: settings.voiceoverVoice,
+        commentaryStyleMode: settings.commentaryStyleMode,
       },
     };
     await saveBrandPreset(preset);
@@ -744,6 +985,8 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
         onSettingsChange({
           ...settings,
           playlist: items,
+          storySegments: undefined,
+          voiceoverClips: undefined,
           videoTitle: `${items.length}-Game Chess Compilation`,
           whiteName: first.headers.White,
           blackName: first.headers.Black,
@@ -767,6 +1010,8 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
     onSettingsChange({
       ...settings,
       playlist: undefined,
+      storySegments: undefined,
+      voiceoverClips: undefined,
       videoTitle: g.title,
       whiteName: g.headers.White,
       blackName: g.headers.Black,
@@ -2958,42 +3203,134 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
             {/* TAB 5: AUDIO, PACING & EXPORT FORMAT */}
             {activeTab === 'audio' && (
               <div className="space-y-4">
-                <div>
-                  <label className="block text-xs font-medium text-gray-300 mb-1">{t.studio.musicTrack}</label>
-                  <select
-                    value={settings.musicTrack}
-                    onChange={(e) =>
-                      onSettingsChange({ ...settings, musicTrack: e.target.value as VideoSettings['musicTrack'] })
-                    }
-                    className="w-full rounded-lg bg-[#0B0D11] border border-white/12 px-3 py-2 text-xs text-white"
-                  >
-                    {MUSIC_TRACKS.map((m) => (
-                      <option key={m.id} value={m.id}>
-                        {lang === 'ar' ? `${m.nameAr} (${m.moodAr})` : `${m.nameEn} — ${m.moodEn}`}
-                      </option>
-                    ))}
-                  </select>
+                {/* Optional Background Music Card */}
+                <div className="rounded-xl bg-[#0B0D11] border border-white/10 p-3.5 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      {effectiveMusicOn ? (
+                        <Music className="w-4 h-4 text-[#D4A853] shrink-0" />
+                      ) : (
+                        <VolumeX className="w-4 h-4 text-gray-500 shrink-0" />
+                      )}
+                      <span className="text-xs font-bold text-white truncate">
+                        {t.studio.musicOptionalTitle}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const turningOn = !effectiveMusicOn;
+                        onSettingsChange({
+                          ...settings,
+                          musicEnabled: turningOn,
+                          musicTrack:
+                            turningOn && settings.musicTrack === 'none'
+                              ? 'cinematic_tension'
+                              : settings.musicTrack,
+                        });
+                      }}
+                      className={`px-2.5 py-1 rounded-lg border text-[11px] font-bold cursor-pointer transition-colors shrink-0 ${
+                        effectiveMusicOn
+                          ? 'bg-[#D4A853]/18 border-[#D4A853]/50 text-[#F6D38B]'
+                          : 'bg-[#12151C] border-white/12 text-gray-400'
+                      }`}
+                    >
+                      {effectiveMusicOn ? t.studio.musicToggleOn : t.studio.musicToggleOff}
+                    </button>
+                  </div>
+
+                  {effectiveMusicOn && (
+                    <div className="space-y-2.5">
+                      <div>
+                        <label className="block text-[11px] font-medium text-gray-400 mb-1">
+                          {t.studio.musicTrack}
+                        </label>
+                        <select
+                          value={settings.musicTrack}
+                          onChange={(e) => {
+                            const val = e.target.value as VideoSettings['musicTrack'];
+                            onSettingsChange({
+                              ...settings,
+                              musicEnabled: val !== 'none',
+                              musicTrack: val,
+                              customMusicDataUrl: undefined,
+                              customMusicName: undefined,
+                            });
+                          }}
+                          className="w-full rounded-lg bg-[#12151C] border border-white/12 px-3 py-2 text-xs text-white"
+                        >
+                          {MUSIC_TRACKS.filter((m) => m.id !== 'none').map((m) => (
+                            <option key={m.id} value={m.id}>
+                              {lang === 'ar' ? `${m.nameAr} (${m.moodAr})` : `${m.nameEn} — ${m.moodEn}`}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      {/* Custom MP3 / Audio Upload */}
+                      <div className="flex flex-wrap items-center gap-2">
+                        <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#12151C] hover:bg-white/10 border border-white/12 text-[11px] font-semibold text-gray-200 cursor-pointer">
+                          <Upload className="w-3.5 h-3.5 text-[#D4A853]" />
+                          <span>{t.studio.musicUploadCustom}</span>
+                          <input
+                            type="file"
+                            accept="audio/*"
+                            className="hidden"
+                            onChange={(e) => {
+                              const file = e.target.files?.[0];
+                              if (file) handleCustomMusicUpload(file);
+                              e.target.value = '';
+                            }}
+                          />
+                        </label>
+
+                        {settings.customMusicDataUrl && (
+                          <div className="flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#D4A853]/12 border border-[#D4A853]/35 text-[11px] text-[#F6D38B] max-w-full">
+                            <span className="truncate max-w-[150px]">
+                              {settings.customMusicName || 'Custom Audio'}
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onSettingsChange({
+                                  ...settings,
+                                  customMusicDataUrl: undefined,
+                                  customMusicName: undefined,
+                                })
+                              }
+                              title={t.studio.musicRemoveCustom}
+                              className="text-red-300 hover:text-red-200 cursor-pointer shrink-0"
+                            >
+                              <Trash2 className="w-3 h-3" />
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      <div>
+                        <div className="flex justify-between text-xs text-gray-300 mb-1">
+                          <span className="flex items-center gap-1">
+                            <Volume2 className="w-3.5 h-3.5" />
+                            {t.studio.musicVolume}
+                          </span>
+                          <span className="font-mono tabular-nums">{Math.round(settings.musicVolume * 100)}%</span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0}
+                          max={1}
+                          step={0.05}
+                          value={settings.musicVolume}
+                          onChange={(e) => onSettingsChange({ ...settings, musicVolume: Number(e.target.value) })}
+                          className="w-full accent-[#D4A853]"
+                        />
+                      </div>
+                    </div>
+                  )}
                 </div>
 
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <div className="flex justify-between text-xs text-gray-300 mb-1">
-                      <span className="flex items-center gap-1">
-                        <Volume2 className="w-3.5 h-3.5" />
-                        {t.studio.musicVolume}
-                      </span>
-                      <span className="font-mono tabular-nums">{Math.round(settings.musicVolume * 100)}%</span>
-                    </div>
-                    <input
-                      type="range"
-                      min={0}
-                      max={1}
-                      step={0.05}
-                      value={settings.musicVolume}
-                      onChange={(e) => onSettingsChange({ ...settings, musicVolume: Number(e.target.value) })}
-                      className="w-full accent-[#D4A853]"
-                    />
-                  </div>
+                {/* Sound Effects & Quick Audio Test */}
+                <div className="space-y-2">
                   <div>
                     <div className="flex justify-between text-xs text-gray-300 mb-1">
                       <span>{t.studio.sfxVolume}</span>
@@ -3009,46 +3346,51 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
                       className="w-full accent-[#D4A853]"
                     />
                   </div>
+
+                  <div className="flex items-center gap-2">
+                    <label className="flex-1 flex items-center justify-between p-2.5 rounded-lg bg-[#0B0D11] border border-white/8 text-xs text-gray-200 cursor-pointer">
+                      <span>{t.studio.soundEffects}</span>
+                      <input
+                        type="checkbox"
+                        checked={settings.soundEffects}
+                        onChange={(e) => onSettingsChange({ ...settings, soundEffects: e.target.checked })}
+                        className="accent-[#D4A853]"
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        playLiveAudioTest(
+                          settings.musicTrack,
+                          settings.musicVolume,
+                          settings.sfxVolume,
+                          settings.soundEffects,
+                          effectiveMusicOn,
+                          settings.customMusicDataUrl
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-lg bg-[#D4A853]/15 hover:bg-[#D4A853]/25 border border-[#D4A853]/35 text-[#D4A853] text-xs font-semibold cursor-pointer shrink-0"
+                    >
+                      <Volume2 className="w-3.5 h-3.5" />
+                      <span>{lang === 'ar' ? 'تجربة الصوت' : 'Test Sound'}</span>
+                    </button>
+                  </div>
                 </div>
 
-                <div className="flex items-center gap-2">
-                  <label className="flex-1 flex items-center justify-between p-2.5 rounded-lg bg-[#0B0D11] border border-white/8 text-xs text-gray-200 cursor-pointer">
-                    <span>{t.studio.soundEffects}</span>
-                    <input
-                      type="checkbox"
-                      checked={settings.soundEffects}
-                      onChange={(e) => onSettingsChange({ ...settings, soundEffects: e.target.checked })}
-                      className="accent-[#D4A853]"
-                    />
-                  </label>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      playLiveAudioTest(
-                        settings.musicTrack,
-                        settings.musicVolume,
-                        settings.sfxVolume,
-                        settings.soundEffects
-                      )
-                    }
-                    className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-lg bg-[#D4A853]/15 hover:bg-[#D4A853]/25 border border-[#D4A853]/35 text-[#D4A853] text-xs font-semibold cursor-pointer shrink-0"
-                  >
-                    <Volume2 className="w-3.5 h-3.5" />
-                    <span>{lang === 'ar' ? 'تجربة الصوت' : 'Test Sound'}</span>
-                  </button>
-                </div>
-
-                {/* Unified Gemini AI Voiceover Studio */}
-                <div className="rounded-xl bg-[#0B0D11] border border-[#D4A853]/25 p-3.5 space-y-3">
+                {/* Unified Gemini AI Story Segmentation & Synced Voiceover Studio */}
+                <div className="rounded-xl bg-[#0B0D11] border border-[#D4A853]/30 p-3.5 space-y-3">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2 min-w-0">
                       <Sparkles className="w-4 h-4 text-[#D4A853] shrink-0" />
-                      <span className="text-xs font-bold text-white truncate">{t.studio.voiceoverTitle}</span>
+                      <span className="text-xs font-bold text-white truncate">{t.studio.aiStoryTitle}</span>
                     </div>
                     <div className="flex items-center gap-2 shrink-0">
-                      <span className="text-[10px] font-mono text-gray-400">
-                        {Object.keys(settings.voiceoverClips || {}).length} {t.studio.voiceoverReady}
-                      </span>
+                      {settings.storySegments && settings.storySegments.length > 0 && (
+                        <span className="text-[10px] font-mono text-[#D4A853]">
+                          {settings.storySegments.filter((s) => Boolean(s.audioBase64)).length}/
+                          {settings.storySegments.length} {t.studio.aiStorySegmentsCount}
+                        </span>
+                      )}
                       <label className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-[#12151C] border border-white/10 text-[11px] text-gray-200 cursor-pointer">
                         <input
                           type="checkbox"
@@ -3061,6 +3403,38 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
                         <span>{lang === 'ar' ? 'تفعيل' : 'On'}</span>
                       </label>
                     </div>
+                  </div>
+
+                  <p className="text-[11px] text-gray-400 leading-relaxed">{t.studio.aiStoryDesc}</p>
+
+                  {/* Style Mode Toggle (Fast Shorts vs Deep Analysis) */}
+                  <div className="grid grid-cols-2 gap-2">
+                    {(
+                      [
+                        ['shorts', `⚡ ${t.studio.aiStoryModeShorts}`],
+                        ['deep', `🎓 ${t.studio.aiStoryModeDeep}`],
+                      ] as const
+                    ).map(([modeVal, modeLabel]) => {
+                      const activeMode = settings.commentaryStyleMode || 'deep';
+                      const isSel = activeMode === modeVal;
+                      return (
+                        <button
+                          key={modeVal}
+                          type="button"
+                          disabled={analyzingStory || generatingVoice}
+                          onClick={() =>
+                            onSettingsChange({ ...settings, commentaryStyleMode: modeVal })
+                          }
+                          className={`py-2 px-2 rounded-lg border text-[11px] font-bold cursor-pointer transition-colors disabled:opacity-50 ${
+                            isSel
+                              ? 'bg-[#D4A853]/18 border-[#D4A853] text-[#F6D38B]'
+                              : 'bg-[#12151C] border-white/10 text-gray-300 hover:border-white/25'
+                          }`}
+                        >
+                          {modeLabel}
+                        </button>
+                      );
+                    })}
                   </div>
 
                   {/* 5 Gemini Speaker Personas */}
@@ -3111,7 +3485,7 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
                             </button>
                             <button
                               type="button"
-                              disabled={Boolean(previewingVoiceId) || generatingVoice}
+                              disabled={Boolean(previewingVoiceId) || generatingVoice || analyzingStory}
                               onClick={() => handlePreviewGeminiVoice(persona.id)}
                               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-white/8 hover:bg-white/15 border border-white/10 text-[11px] font-medium text-gray-100 cursor-pointer disabled:opacity-50 shrink-0"
                             >
@@ -3124,34 +3498,133 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-2">
+                  {/* Two-Step or One-Click Story Analysis & Synced Audio Generation */}
+                  <div className="grid grid-cols-1 gap-2">
                     <button
                       type="button"
-                      disabled={generatingVoice || Boolean(previewingVoiceId)}
-                      onClick={handleGenerateVoiceovers}
-                      className="flex-1 py-2.5 px-3 rounded-lg bg-[#D4A853]/20 hover:bg-[#D4A853]/30 border border-[#D4A853]/45 text-[#F6D38B] text-xs font-bold cursor-pointer disabled:opacity-50"
+                      disabled={analyzingStory || generatingVoice || Boolean(previewingVoiceId) || game.moves.length === 0}
+                      onClick={() => runFullStoryScriptAnalysis()}
+                      className="w-full py-2.5 px-3 rounded-lg bg-[#12151C] hover:bg-[#191E29] border border-[#D4A853]/35 text-[#F3F4F6] text-xs font-bold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
                     >
-                      {generatingVoice
-                        ? `${t.studio.generateVoiceover} (${voiceProgress})`
-                        : t.studio.generateVoiceover}
+                      <Wand2 className={`w-3.5 h-3.5 text-[#D4A853] ${analyzingStory ? 'animate-spin' : ''}`} />
+                      <span>
+                        {analyzingStory
+                          ? `${t.studio.aiStoryAnalyzing} ${storyProgress}`
+                          : t.studio.aiStoryAnalyzeBtn}
+                      </span>
                     </button>
-                    {Object.keys(settings.voiceoverClips || {}).length > 0 && (
+
+                    <div className="flex items-center gap-2">
                       <button
                         type="button"
-                        disabled={generatingVoice}
-                        onClick={() =>
-                          onSettingsChange({
-                            ...settings,
-                            voiceoverClips: {},
-                            voiceoverEnabled: false,
-                          })
-                        }
-                        className="px-3 py-2.5 rounded-lg bg-[#12151C] hover:bg-red-500/15 border border-white/10 hover:border-red-400/30 text-[11px] text-gray-300 hover:text-red-300 cursor-pointer disabled:opacity-50"
+                        disabled={generatingVoice || analyzingStory || Boolean(previewingVoiceId) || game.moves.length === 0}
+                        onClick={handleGenerateVoiceovers}
+                        className="flex-1 py-2.5 px-3 rounded-lg bg-[#D4A853]/25 hover:bg-[#D4A853]/35 border border-[#D4A853]/55 text-[#F6D38B] text-xs font-bold flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
                       >
-                        {t.studio.voiceoverClearClips}
+                        <Mic className={`w-3.5 h-3.5 ${generatingVoice ? 'animate-pulse' : ''}`} />
+                        <span>
+                          {generatingVoice
+                            ? `${t.studio.generateVoiceover} (${voiceProgress})`
+                            : t.studio.aiStorySyncVoiceBtn}
+                        </span>
                       </button>
-                    )}
+
+                      {((settings.storySegments && settings.storySegments.length > 0) ||
+                        Object.keys(settings.voiceoverClips || {}).length > 0) && (
+                        <button
+                          type="button"
+                          disabled={generatingVoice || analyzingStory}
+                          onClick={() => {
+                            stopLiveVoiceover();
+                            onSettingsChange({
+                              ...settings,
+                              storySegments: undefined,
+                              voiceoverClips: {},
+                              voiceoverEnabled: false,
+                            });
+                          }}
+                          className="px-3 py-2.5 rounded-lg bg-[#12151C] hover:bg-red-500/15 border border-white/10 hover:border-red-400/30 text-[11px] text-gray-300 hover:text-red-300 cursor-pointer disabled:opacity-50 shrink-0"
+                        >
+                          {t.studio.aiStoryClearBtn}
+                        </button>
+                      )}
+                    </div>
                   </div>
+
+                  {/* Interactive Synced Storyboard Segments List */}
+                  {settings.storySegments && settings.storySegments.length > 0 && (
+                    <div className="space-y-2 max-h-80 overflow-y-auto pr-1 pt-1 border-t border-white/8">
+                      {settings.storySegments.map((seg) => {
+                        const plyBadge =
+                          seg.phase === 'intro'
+                            ? lang === 'ar'
+                              ? 'المقدمة'
+                              : 'Intro'
+                            : seg.phase === 'outro'
+                            ? lang === 'ar'
+                              ? 'الخاتمة'
+                              : 'Outro'
+                            : seg.startPly === seg.endPly
+                            ? lang === 'ar'
+                              ? `نقلة #${seg.startPly}`
+                              : `Ply #${seg.startPly}`
+                            : lang === 'ar'
+                            ? `نقلات ${seg.startPly}–${seg.endPly}`
+                            : `Plies ${seg.startPly}–${seg.endPly}`;
+
+                        const isSegPlaying = playingSegmentId === seg.id;
+                        return (
+                          <div
+                            key={seg.id}
+                            className={`p-2.5 rounded-lg border space-y-1.5 ${
+                              seg.phase === 'tactic'
+                                ? 'bg-[#D4A853]/8 border-[#D4A853]/35'
+                                : 'bg-[#12151C] border-white/8'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-1.5 min-w-0">
+                                <span className="px-1.5 py-0.5 rounded bg-white/8 text-[10px] font-mono font-bold text-[#D4A853] shrink-0">
+                                  {plyBadge}
+                                </span>
+                                <span className="text-[11px] font-semibold text-white truncate">
+                                  {seg.title}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                {seg.audioDurationSec ? (
+                                  <span className="px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 text-[10px] font-mono">
+                                    {seg.audioDurationSec.toFixed(1)}s
+                                  </span>
+                                ) : (
+                                  <span className="text-[10px] text-gray-500">
+                                    {lang === 'ar' ? 'بلا صوت' : 'No audio'}
+                                  </span>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={generatingVoice || analyzingStory || Boolean(playingSegmentId)}
+                                  onClick={() => handlePlayOrSynthesizeSegment(seg)}
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-white/8 hover:bg-white/15 border border-white/10 text-[10px] font-semibold text-white cursor-pointer disabled:opacity-50"
+                                >
+                                  <Play className={`w-2.5 h-2.5 text-[#D4A853] ${isSegPlaying ? 'animate-pulse' : ''}`} />
+                                  <span>{isSegPlaying ? '...' : t.studio.aiStoryPlaySeg}</span>
+                                </button>
+                              </div>
+                            </div>
+                            <textarea
+                              rows={2}
+                              value={seg.text}
+                              onChange={(e) => handleUpdateStorySegmentText(seg.id, e.target.value)}
+                              className="w-full rounded bg-[#0B0D11] border border-white/10 px-2 py-1.5 text-[11px] text-gray-200 leading-relaxed resize-none focus:outline-none focus:border-[#D4A853]/50"
+                            />
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {storyError && <p className="text-[11px] text-red-400">{storyError}</p>}
                   {voiceError && <p className="text-[11px] text-red-400">{voiceError}</p>}
                 </div>
 

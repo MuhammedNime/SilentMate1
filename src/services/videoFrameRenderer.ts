@@ -6,6 +6,7 @@ import type {
   GameMove,
   MoveClassification,
   ParsedGame,
+  StoryNarrationSegment,
   VideoMoveAnnotation,
   VideoSettings,
 } from '../types/chess';
@@ -64,6 +65,19 @@ export interface MoveTimingSlot {
   puzzleFreezeSec: number;
 }
 
+export interface StoryTimelineAnchor {
+  segmentId: string;
+  phase: StoryNarrationSegment['phase'];
+  title: string;
+  text: string;
+  startPly: number;
+  endPly: number;
+  startSec: number;
+  endSec: number;
+  audioBase64?: string;
+  audioDurationSec?: number;
+}
+
 export interface TimelineInfo {
   hookEnd: number;
   introEnd: number;
@@ -76,6 +90,7 @@ export interface TimelineInfo {
   chapters: ChapterTimelineInfo[];
   chapterTransitions: ChapterTransitionSlot[];
   moveSlots: MoveTimingSlot[];
+  storyAnchors: StoryTimelineAnchor[];
   finalWhiteScore: number;
   finalBlackScore: number;
 }
@@ -111,7 +126,22 @@ export function computeTimeline(game: ParsedGame, settings: VideoSettings): Time
   const hookEnd = settings.viralHookEnabled
     ? Math.max(0.8, Math.min(3.0, settings.viralHookDurationSec ?? 1.8))
     : 0;
-  const introEnd = hookEnd + Math.max(0, settings.introDurationSec);
+
+  const storySegments = Array.isArray(settings.storySegments) ? settings.storySegments : [];
+  const introSeg = storySegments.find((s) => s.phase === 'intro' || s.startPly === 0);
+  const outroSeg = storySegments.find((s) => s.phase === 'outro');
+  const moveStorySegs = storySegments.filter(
+    (s) => s.phase !== 'intro' && s.phase !== 'outro' && s.startPly >= 1 && s.endPly >= s.startPly
+  );
+
+  const baseIntroDur = Math.max(0, settings.introDurationSec);
+  const effectiveIntroDur =
+    settings.voiceoverEnabled && introSeg?.audioDurationSec
+      ? Math.max(baseIntroDur, introSeg.audioDurationSec + 0.35)
+      : introSeg && baseIntroDur <= 0 && introSeg.text.trim()
+      ? 2.2
+      : baseIntroDur;
+  const introEnd = hookEnd + effectiveIntroDur;
   const chapterCardDur = Math.max(0.8, Math.min(5.0, settings.chapterDurationSec ?? 2.2));
 
   const sourceItems =
@@ -131,6 +161,23 @@ export function computeTimeline(game: ParsedGame, settings: VideoSettings): Time
   const moveSlots: MoveTimingSlot[] = [];
   const chapters: ChapterTimelineInfo[] = [];
   const chapterTransitions: ChapterTransitionSlot[] = [];
+  const storyAnchors: StoryTimelineAnchor[] = [];
+
+  if (introSeg && effectiveIntroDur > 0.05) {
+    storyAnchors.push({
+      segmentId: introSeg.id,
+      phase: introSeg.phase,
+      title: introSeg.title,
+      text: introSeg.text,
+      startPly: introSeg.startPly,
+      endPly: introSeg.endPly,
+      startSec: hookEnd,
+      endSec: introEnd,
+      audioBase64: introSeg.audioBase64,
+      audioDurationSec: introSeg.audioDurationSec,
+    });
+  }
+
   let cursor = introEnd;
   let cumWhite = 0;
   let cumBlack = 0;
@@ -183,6 +230,15 @@ export function computeTimeline(game: ParsedGame, settings: VideoSettings): Time
         ? settings.puzzlePly ?? (chEndIdx >= chStartIdx ? chMoves[chEndIdx]?.ply : undefined)
         : undefined;
 
+    interface DraftMove {
+      plyIndex: number;
+      move: (typeof chMoves)[number];
+      extraPauseSec: number;
+      puzzleFreezeSec: number;
+      ghostDurationSec: number;
+    }
+
+    const drafts: DraftMove[] = [];
     for (let i = chStartIdx; i <= chEndIdx; i++) {
       const move = chMoves[i];
       if (!move) continue;
@@ -198,7 +254,12 @@ export function computeTimeline(game: ParsedGame, settings: VideoSettings): Time
         }
       }
 
-      if (c === 0 && settings.voiceoverEnabled && settings.voiceoverClips?.[move.ply]) {
+      const coveredByStoryAudio =
+        c === 0 &&
+        moveStorySegs.some(
+          (s) => Boolean(s.audioBase64) && move.ply >= s.startPly && move.ply <= s.endPly
+        );
+      if (c === 0 && settings.voiceoverEnabled && !coveredByStoryAudio && settings.voiceoverClips?.[move.ply]) {
         extraPauseSec = Math.max(extraPauseSec, 1.8);
       }
 
@@ -217,29 +278,92 @@ export function computeTimeline(game: ParsedGame, settings: VideoSettings): Time
 
       const ghostDurationSec = canShowGhost ? 1.65 : 0;
 
+      drafts.push({
+        plyIndex: i,
+        move,
+        extraPauseSec,
+        puzzleFreezeSec,
+        ghostDurationSec,
+      });
+    }
+
+    // Lock exact story segment audio durations onto matching chapter-0 moves so audio & board stay synchronized
+    if (c === 0 && drafts.length > 0 && moveStorySegs.length > 0) {
+      for (const seg of moveStorySegs) {
+        if (!settings.voiceoverEnabled || !seg.audioDurationSec || seg.audioDurationSec <= 0) continue;
+        const matching = drafts.filter(
+          (d) => d.move.ply >= seg.startPly && d.move.ply <= seg.endPly
+        );
+        if (matching.length === 0) continue;
+
+        let activeSpanSec = 0;
+        for (let k = 0; k < matching.length; k++) {
+          const dm = matching[k];
+          const bodySpan =
+            dm.ghostDurationSec > 0
+              ? effectiveMoveDuration + 0.12 + dm.ghostDurationSec
+              : effectiveMoveDuration;
+          // Exclude initial puzzle freeze on first move so narration begins as move begins
+          const freeze = k === 0 ? 0 : dm.puzzleFreezeSec;
+          activeSpanSec += freeze + bodySpan + dm.extraPauseSec;
+        }
+        const neededSpanSec = seg.audioDurationSec + 0.34;
+        if (neededSpanSec > activeSpanSec) {
+          const perMoveAdd = (neededSpanSec - activeSpanSec) / matching.length;
+          for (const dm of matching) {
+            dm.extraPauseSec += perMoveAdd;
+          }
+        }
+      }
+    }
+
+    const chapterSlotsStartIdx = moveSlots.length;
+    for (const dm of drafts) {
       const startSec = cursor;
-      const moveBeginSec = startSec + puzzleFreezeSec;
+      const moveBeginSec = startSec + dm.puzzleFreezeSec;
       const glideEndSec = moveBeginSec + glideDuration;
       const landDoneSec = moveBeginSec + effectiveMoveDuration;
-      const ghostStartSec = ghostDurationSec > 0 ? landDoneSec + 0.12 : undefined;
+      const ghostStartSec = dm.ghostDurationSec > 0 ? landDoneSec + 0.12 : undefined;
       const ghostEndSec =
-        ghostStartSec !== undefined ? ghostStartSec + ghostDurationSec : undefined;
-      const endSec = (ghostEndSec ?? landDoneSec) + extraPauseSec;
+        ghostStartSec !== undefined ? ghostStartSec + dm.ghostDurationSec : undefined;
+      const endSec = (ghostEndSec ?? landDoneSec) + dm.extraPauseSec;
 
       moveSlots.push({
         chapterIndex: c,
-        plyIndex: i,
-        ply: move.ply,
+        plyIndex: dm.plyIndex,
+        ply: dm.move.ply,
         startSec,
         moveBeginSec,
         glideEndSec,
         ghostStartSec,
         ghostEndSec,
         endSec,
-        extraPauseSec,
-        puzzleFreezeSec,
+        extraPauseSec: dm.extraPauseSec,
+        puzzleFreezeSec: dm.puzzleFreezeSec,
       });
       cursor = endSec;
+    }
+
+    if (c === 0 && moveStorySegs.length > 0) {
+      const ch0Slots = moveSlots.slice(chapterSlotsStartIdx);
+      for (const seg of moveStorySegs) {
+        const segSlots = ch0Slots.filter((sl) => sl.ply >= seg.startPly && sl.ply <= seg.endPly);
+        if (segSlots.length === 0) continue;
+        const firstSlot = segSlots[0];
+        const lastSlot = segSlots[segSlots.length - 1];
+        storyAnchors.push({
+          segmentId: seg.id,
+          phase: seg.phase,
+          title: seg.title,
+          text: seg.text,
+          startPly: seg.startPly,
+          endPly: seg.endPly,
+          startSec: firstSlot.moveBeginSec,
+          endSec: lastSlot.endSec,
+          audioBase64: seg.audioBase64,
+          audioDurationSec: seg.audioDurationSec,
+        });
+      }
     }
 
     const resPts = scoreFromResult(chGame.result);
@@ -270,7 +394,30 @@ export function computeTimeline(game: ParsedGame, settings: VideoSettings): Time
 
   const firstCh = chapters[0];
   const movesEnd = cursor;
-  const totalDuration = Math.max(1.5, movesEnd + Math.max(0, settings.outroDurationSec));
+  const baseOutroDur = Math.max(0, settings.outroDurationSec);
+  const effectiveOutroDur =
+    settings.voiceoverEnabled && outroSeg?.audioDurationSec
+      ? Math.max(baseOutroDur, outroSeg.audioDurationSec + 0.42)
+      : outroSeg && baseOutroDur <= 0 && outroSeg.text.trim()
+      ? 2.8
+      : baseOutroDur;
+  const totalDuration = Math.max(1.5, movesEnd + effectiveOutroDur);
+
+  if (outroSeg && effectiveOutroDur > 0.05) {
+    storyAnchors.push({
+      segmentId: outroSeg.id,
+      phase: outroSeg.phase,
+      title: outroSeg.title,
+      text: outroSeg.text,
+      startPly: outroSeg.startPly,
+      endPly: outroSeg.endPly,
+      startSec: movesEnd,
+      endSec: totalDuration,
+      audioBase64: outroSeg.audioBase64,
+      audioDurationSec: outroSeg.audioDurationSec,
+    });
+  }
+
   const result: TimelineInfo = {
     hookEnd,
     introEnd,
@@ -283,6 +430,7 @@ export function computeTimeline(game: ParsedGame, settings: VideoSettings): Time
     chapters,
     chapterTransitions,
     moveSlots,
+    storyAnchors,
     finalWhiteScore: cumWhite,
     finalBlackScore: cumBlack,
   };
@@ -938,14 +1086,14 @@ function drawDedicatedCommentaryCard(
 
   // Body lines
   const trimmed = text.trim();
-  const bodyFontSize = Math.round((h > 105 * scale ? 15 : 13.5) * scale);
+  const bodyFontSize = Math.round((h > 110 * scale ? 14 : 13) * scale);
   ctx.font = `600 ${bodyFontSize}px "IBM Plex Sans Arabic", "Plus Jakarta Sans", sans-serif`;
   ctx.fillStyle = style === 'gold' ? '#FEF3C7' : '#F3F4F6';
   ctx.textAlign = isRtl ? 'right' : 'left';
   ctx.textBaseline = 'top';
 
   const maxTextW = Math.max(60, w - pad * 2);
-  const maxLines = h > 110 * scale ? 3 : 2;
+  const maxLines = h > 125 * scale ? 4 : h > 95 * scale ? 3 : 2;
   const lines = wrapTextLines(ctx, trimmed, maxTextW, maxLines);
   const lineH = bodyFontSize * 1.38;
   const startY = y + Math.round(32 * scale);
@@ -2107,6 +2255,10 @@ export function renderVideoFrame(
 
   ctx.restore(); // End board clip & zoom transform
 
+  const activeStoryAnchor = timeline.storyAnchors.find(
+    (a) => timeSec >= a.startSec - 0.001 && timeSec < a.endSec
+  );
+
   // Determine commentary text for Dedicated Panel vs Optional Board Overlay
   const placement = settings.captionPlacement || 'panel';
   let commentaryTitle = 'SILENTMATE COMMENTARY';
@@ -2129,6 +2281,21 @@ export function renderVideoFrame(
   } else if (activeAnn?.caption?.trim() && visibleMove && !inViralHook && !inIntro && !inOutro && !activeTransition) {
     commentaryTitle = `${visibleMove.moveNumber}${visibleMove.color === 'w' ? '.' : '...'} ${visibleMove.san}`;
     commentaryBody = activeAnn.caption.trim();
+  } else if (
+    activeStoryAnchor &&
+    activeStoryAnchor.phase !== 'intro' &&
+    activeStoryAnchor.phase !== 'outro' &&
+    activeStoryAnchor.text.trim() &&
+    !inViralHook &&
+    !inIntro &&
+    !inOutro &&
+    !activeTransition
+  ) {
+    commentaryTitle = activeStoryAnchor.title.trim() || commentaryTitle;
+    commentaryBody = activeStoryAnchor.text.trim();
+    if (activeStoryAnchor.phase === 'tactic') {
+      commentaryStyle = 'gold';
+    }
   } else if (
     settings.showOpeningToast !== false &&
     visibleMove &&
@@ -2554,8 +2721,8 @@ export function renderVideoFrame(
     );
   }
 
-  // 10B. Intro Overlay Slate (with player portraits!)
-  if (inIntro && settings.introDurationSec > 0) {
+  // 10B. Intro Overlay Slate (with player portraits + synced AI intro narration card)
+  if (inIntro && timeline.introEnd > timeline.hookEnd) {
     const introSpan = timeline.introEnd - timeline.hookEnd;
     const introLocal = timeSec - timeline.hookEnd;
     const introAlpha =
@@ -2577,16 +2744,16 @@ export function renderVideoFrame(
         ? `${settings.tournamentName.toUpperCase()} · ${timeline.chapters.length} GAMES`
         : settings.tournamentName.toUpperCase(),
       width / 2,
-      height * 0.3
+      height * 0.28
     );
 
     ctx.fillStyle = '#FFFFFF';
     ctx.font = `800 ${Math.round(40 * scale)}px "IBM Plex Sans Arabic", "Outfit", sans-serif`;
-    ctx.fillText(settings.videoTitle.slice(0, 34), width / 2, height * 0.4);
+    ctx.fillText(settings.videoTitle.slice(0, 34), width / 2, height * 0.37);
 
     if (!settings.guessTheEloMode && (assets.whiteAvatar || assets.blackAvatar)) {
       const r = Math.round(30 * scale);
-      const yAv = height * 0.52;
+      const yAv = height * 0.49;
       const drawIntroAv = (img: HTMLImageElement | null, cx: number, isW: boolean) => {
         ctx.save();
         ctx.beginPath();
@@ -2616,7 +2783,7 @@ export function renderVideoFrame(
         ? `Game 1 / ${timeline.chapters.length}: ${introWhite}  vs  ${introBlack}`
         : `${introWhite}  vs  ${introBlack}`,
       width / 2,
-      height * (!settings.guessTheEloMode && (assets.whiteAvatar || assets.blackAvatar) ? 0.62 : 0.52)
+      height * (!settings.guessTheEloMode && (assets.whiteAvatar || assets.blackAvatar) ? 0.59 : 0.49)
     );
 
     ctx.fillStyle = 'rgba(212, 168, 83, 0.9)';
@@ -2624,9 +2791,30 @@ export function renderVideoFrame(
     ctx.fillText(
       `${activeGame.eco} · ${activeGame.openingName}`,
       width / 2,
-      height * (!settings.guessTheEloMode && (assets.whiteAvatar || assets.blackAvatar) ? 0.69 : 0.6)
+      height * (!settings.guessTheEloMode && (assets.whiteAvatar || assets.blackAvatar) ? 0.65 : 0.56)
     );
     ctx.restore();
+
+    if (activeStoryAnchor?.phase === 'intro' && activeStoryAnchor.text.trim()) {
+      const capW = Math.min(width * 0.88, 660 * scale);
+      const capH = Math.round(112 * scale);
+      const capX = (width - capW) / 2;
+      const capY = height - capH - Math.round(32 * scale);
+      drawDedicatedCommentaryCard(
+        ctx,
+        capX,
+        capY,
+        capW,
+        capH,
+        activeStoryAnchor.title.trim() || 'INTRO',
+        activeStoryAnchor.text.trim(),
+        'dark',
+        null,
+        tpl.accentColor,
+        scale,
+        Math.max(0, Math.min(1, introAlpha))
+      );
+    }
   }
 
   // 10C. Multi-Game Chapter Transition Slate
@@ -2643,8 +2831,8 @@ export function renderVideoFrame(
     );
   }
 
-  // 11. Outro Result Card (with Guess-the-Elo Reveal + Multi-Game Series Score)
-  if (inOutro && settings.outroDurationSec > 0) {
+  // 11. Outro Result Card (with Guess-the-Elo Reveal + Multi-Game Series Score + AI Outro Caption)
+  if (inOutro && timeline.totalDuration > timeline.movesEnd) {
     const outroElapsed = timeSec - timeline.movesEnd;
     const fadeIn = Math.min(1, outroElapsed / 0.45);
     const hasAnalyzed =
@@ -2657,6 +2845,26 @@ export function renderVideoFrame(
     const cardH = Math.round((summary || settings.guessTheEloMode ? 174 : 130) * scale);
     const cx = (width - cardW) / 2;
     const cy = height - cardH - Math.round(34 * scale);
+
+    if (activeStoryAnchor?.phase === 'outro' && activeStoryAnchor.text.trim()) {
+      const capH = Math.round(108 * scale);
+      const capY = Math.max(Math.round(18 * scale), cy - capH - Math.round(14 * scale));
+      drawDedicatedCommentaryCard(
+        ctx,
+        cx,
+        capY,
+        cardW,
+        capH,
+        activeStoryAnchor.title.trim() || 'OUTRO',
+        activeStoryAnchor.text.trim(),
+        'gold',
+        null,
+        tpl.accentColor,
+        scale,
+        fadeIn
+      );
+    }
+
     ctx.fillStyle = 'rgba(11, 13, 17, 0.94)';
     ctx.strokeStyle = tpl.accentColor;
     ctx.lineWidth = Math.max(1.5, 2 * scale);

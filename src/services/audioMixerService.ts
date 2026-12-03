@@ -122,7 +122,9 @@ export function playLiveAudioTest(
   track: MusicTrackId,
   musicVolume = 0.5,
   sfxVolume = 0.7,
-  soundEffects = true
+  soundEffects = true,
+  musicEnabled = true,
+  customMusicDataUrl?: string
 ) {
   const ctx = getLiveAudioContext();
   if (!ctx) return;
@@ -133,7 +135,28 @@ export function playLiveAudioTest(
     scheduleWoodTap(ctx, ctx.destination, now + 0.32, sfxVolume, true);
   }
 
-  if (track !== 'none' && musicVolume > 0.01) {
+  if (musicEnabled && track !== 'none' && musicVolume > 0.01) {
+    if (customMusicDataUrl) {
+      try {
+        const ab = decodeBase64AudioToArrayBuffer(customMusicDataUrl);
+        ctx.decodeAudioData(ab.slice(0)).then((decoded) => {
+          const src = ctx.createBufferSource();
+          src.buffer = decoded;
+          const g = ctx.createGain();
+          g.gain.setValueAtTime(0.001, ctx.currentTime);
+          g.gain.linearRampToValueAtTime(musicVolume * 0.42, ctx.currentTime + 0.15);
+          g.gain.setValueAtTime(musicVolume * 0.42, ctx.currentTime + 1.4);
+          g.gain.linearRampToValueAtTime(0.001, ctx.currentTime + 1.9);
+          src.connect(g);
+          g.connect(ctx.destination);
+          src.start(ctx.currentTime, 0, Math.min(decoded.duration, 1.95));
+        }).catch(() => {});
+        return;
+      } catch {
+        // fall through to built-in chord preview
+      }
+    }
+
     const freqs =
       track === 'electronic_pulse'
         ? [110, 220, 329.63]
@@ -201,6 +224,19 @@ function scheduleCountdownTick(ctx: BaseAudioContext, dest: AudioNode, time: num
   osc.stop(time + 0.16);
 }
 
+let activeLiveVoiceSource: AudioBufferSourceNode | null = null;
+
+export function stopLiveVoiceover() {
+  if (activeLiveVoiceSource) {
+    try {
+      activeLiveVoiceSource.stop();
+    } catch {
+      // ignore if already stopped
+    }
+    activeLiveVoiceSource = null;
+  }
+}
+
 export function playVoiceoverClipBase64(base64OrDataUrl: string, volume = 0.95) {
   const ctx = getLiveAudioContext();
   if (!ctx || !base64OrDataUrl) return;
@@ -210,12 +246,19 @@ export function playVoiceoverClipBase64(base64OrDataUrl: string, volume = 0.95) 
     const bytes = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
     ctx.decodeAudioData(bytes.buffer.slice(0)).then((decoded) => {
+      stopLiveVoiceover();
       const src = ctx.createBufferSource();
       src.buffer = decoded;
       const g = ctx.createGain();
       g.gain.value = volume;
       src.connect(g);
       g.connect(ctx.destination);
+      src.onended = () => {
+        if (activeLiveVoiceSource === src) {
+          activeLiveVoiceSource = null;
+        }
+      };
+      activeLiveVoiceSource = src;
       src.start();
     }).catch(() => {});
   } catch {
@@ -223,15 +266,225 @@ export function playVoiceoverClipBase64(base64OrDataUrl: string, volume = 0.95) 
   }
 }
 
-function scheduleBackgroundMusic(
+interface LiveMusicSession {
+  token: number;
+  bus: GainNode;
+  sources: AudioNode[];
+  timerId: number | null;
+}
+
+let liveMusicSession: LiveMusicSession | null = null;
+let liveMusicTokenCounter = 0;
+
+export function stopLiveBackgroundMusic() {
+  liveMusicTokenCounter++;
+  if (!liveMusicSession) return;
+  if (liveMusicSession.timerId !== null) {
+    window.clearInterval(liveMusicSession.timerId);
+  }
+  for (const node of liveMusicSession.sources) {
+    try {
+      if ('stop' in node && typeof (node as AudioScheduledSourceNode).stop === 'function') {
+        (node as AudioScheduledSourceNode).stop();
+      }
+      node.disconnect();
+    } catch {
+      // ignore stopped nodes
+    }
+  }
+  try {
+    liveMusicSession.bus.disconnect();
+  } catch {
+    // ignore
+  }
+  liveMusicSession = null;
+}
+
+export function updateLiveBackgroundMusicMix(
+  volume: number,
+  musicEnabled: boolean,
+  isVoiceSpeaking = false
+) {
+  if (!liveMusicSession) return;
+  const ctx = getLiveAudioContext();
+  if (!ctx) return;
+  const normal = musicEnabled ? Math.max(0, Math.min(1, volume)) * 0.42 : 0;
+  const target = isVoiceSpeaking ? normal * 0.24 : normal;
+  liveMusicSession.bus.gain.setTargetAtTime(target, ctx.currentTime, 0.08);
+}
+
+export function startLiveBackgroundMusic(
+  track: MusicTrackId,
+  volume: number,
+  musicEnabled = true,
+  customMusicDataUrl?: string,
+  offsetSec = 0
+) {
+  stopLiveBackgroundMusic();
+  if (!musicEnabled || track === 'none' || volume <= 0.01) return;
+
+  const ctx = getLiveAudioContext();
+  if (!ctx) return;
+  const token = ++liveMusicTokenCounter;
+
+  const bus = ctx.createGain();
+  bus.gain.setValueAtTime(0.001, ctx.currentTime);
+  bus.gain.linearRampToValueAtTime(Math.max(0, Math.min(1, volume)) * 0.42, ctx.currentTime + 0.35);
+  bus.connect(ctx.destination);
+
+  const session: LiveMusicSession = { token, bus, sources: [], timerId: null };
+  liveMusicSession = session;
+
+  if (customMusicDataUrl) {
+    try {
+      const ab = decodeBase64AudioToArrayBuffer(customMusicDataUrl);
+      ctx
+        .decodeAudioData(ab.slice(0))
+        .then((decoded) => {
+          if (liveMusicTokenCounter !== token || liveMusicSession !== session) return;
+          const src = ctx.createBufferSource();
+          src.buffer = decoded;
+          src.loop = true;
+          src.connect(bus);
+          const safeOffset = decoded.duration > 0.2 ? Math.max(0, offsetSec) % decoded.duration : 0;
+          src.start(ctx.currentTime, safeOffset);
+          session.sources.push(src);
+        })
+        .catch(() => {
+          // If custom file fails to decode, keep silent rather than crashing live playback
+        });
+      return;
+    } catch {
+      return;
+    }
+  }
+
+  const progressions: Record<Exclude<MusicTrackId, 'none'>, number[][]> = {
+    cinematic_tension: [
+      [146.83, 220.0, 261.63, 349.23],
+      [130.81, 196.0, 246.94, 329.63],
+      [116.54, 174.61, 220.0, 293.66],
+      [110.0, 164.81, 220.0, 277.18],
+    ],
+    grandmaster_piano: [
+      [130.81, 196.0, 246.94, 329.63],
+      [110.0, 164.81, 220.0, 293.66],
+      [174.61, 220.0, 261.63, 349.23],
+      [146.83, 196.0, 246.94, 329.63],
+    ],
+    electronic_pulse: [
+      [110.0, 220.0, 261.63, 329.63],
+      [130.81, 261.63, 329.63, 392.0],
+      [146.83, 293.66, 349.23, 440.0],
+      [123.47, 246.94, 293.66, 392.0],
+    ],
+    minimal_strings: [
+      [146.83, 220.0, 293.66],
+      [130.81, 196.0, 261.63],
+      [116.54, 174.61, 233.08],
+      [110.0, 164.81, 220.0],
+    ],
+  };
+
+  const chords = progressions[track];
+  const barLen = track === 'electronic_pulse' ? 2.1 : track === 'grandmaster_piano' ? 3.0 : 3.2;
+  let barIdx = 0;
+
+  const scheduleBar = (t: number) => {
+    if (liveMusicTokenCounter !== token || liveMusicSession !== session) return;
+    const chord = chords[barIdx % chords.length];
+    barIdx++;
+    const segEnd = t + barLen;
+
+    if (track === 'cinematic_tension' || track === 'minimal_strings') {
+      chord.forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const filter = ctx.createBiquadFilter();
+        const g = ctx.createGain();
+        osc.type = idx === 0 ? 'sawtooth' : 'triangle';
+        osc.frequency.setValueAtTime(freq, t);
+        filter.type = 'lowpass';
+        filter.frequency.setValueAtTime(idx === 0 ? 360 : 760, t);
+        g.gain.setValueAtTime(0.001, t);
+        g.gain.linearRampToValueAtTime(idx === 0 ? 0.22 : 0.12, t + 0.6);
+        g.gain.setValueAtTime(idx === 0 ? 0.22 : 0.12, Math.max(t + 0.6, segEnd - 0.5));
+        g.gain.linearRampToValueAtTime(0.001, segEnd);
+        osc.connect(filter);
+        filter.connect(g);
+        g.connect(bus);
+        osc.start(t);
+        osc.stop(segEnd + 0.05);
+        session.sources.push(osc);
+      });
+    } else if (track === 'grandmaster_piano') {
+      const step = barLen / 4;
+      chord.forEach((freq, idx) => {
+        const nt = t + idx * step;
+        const osc = ctx.createOscillator();
+        const g = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(freq * 1.5, nt);
+        g.gain.setValueAtTime(0.001, nt);
+        g.gain.linearRampToValueAtTime(0.24, nt + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.001, nt + 1.8);
+        osc.connect(g);
+        g.connect(bus);
+        osc.start(nt);
+        osc.stop(nt + 1.85);
+        session.sources.push(osc);
+      });
+    } else if (track === 'electronic_pulse') {
+      const step = barLen / 8;
+      for (let s = 0; s < 8; s++) {
+        const nt = t + s * step;
+        const osc = ctx.createOscillator();
+        const filter = ctx.createBiquadFilter();
+        const g = ctx.createGain();
+        osc.type = 'sawtooth';
+        osc.frequency.setValueAtTime(chord[s % chord.length], nt);
+        filter.type = 'lowpass';
+        filter.frequency.setValueAtTime(950, nt);
+        filter.frequency.exponentialRampToValueAtTime(280, nt + step * 0.8);
+        g.gain.setValueAtTime(0.001, nt);
+        g.gain.linearRampToValueAtTime(0.18, nt + 0.01);
+        g.gain.exponentialRampToValueAtTime(0.001, nt + step * 0.85);
+        osc.connect(filter);
+        filter.connect(g);
+        g.connect(bus);
+        osc.start(nt);
+        osc.stop(nt + step * 0.9);
+        session.sources.push(osc);
+      }
+    }
+    if (session.sources.length > 64) {
+      session.sources.splice(0, session.sources.length - 48);
+    }
+  };
+
+  let nextBarStart = ctx.currentTime + 0.04;
+  scheduleBar(nextBarStart);
+  nextBarStart += barLen;
+
+  session.timerId = window.setInterval(() => {
+    if (liveMusicTokenCounter !== token || liveMusicSession !== session) return;
+    while (nextBarStart < ctx.currentTime + 1.0) {
+      scheduleBar(nextBarStart);
+      nextBarStart += barLen;
+    }
+  }, 350);
+}
+
+async function scheduleBackgroundMusic(
   ctx: OfflineAudioContext,
   dest: AudioNode,
   track: MusicTrackId,
   durationSec: number,
   volume: number,
-  duckWindows: Array<{ start: number; end: number }> = []
+  duckWindows: Array<{ start: number; end: number }> = [],
+  musicEnabled = true,
+  customMusicDataUrl?: string
 ) {
-  if (track === 'none' || volume <= 0.01) return;
+  if (!musicEnabled || track === 'none' || volume <= 0.01) return;
 
   const normalGain = volume * 0.42;
   const duckedGain = normalGain * 0.24;
@@ -256,6 +509,21 @@ function scheduleBackgroundMusic(
     musicBus.gain.linearRampToValueAtTime(0.001, durationSec - 0.05);
   }
   musicBus.connect(dest);
+
+  if (customMusicDataUrl) {
+    try {
+      const ab = decodeBase64AudioToArrayBuffer(customMusicDataUrl);
+      const decoded = await ctx.decodeAudioData(ab.slice(0));
+      const src = ctx.createBufferSource();
+      src.buffer = decoded;
+      src.loop = true;
+      src.connect(musicBus);
+      src.start(0, 0, durationSec);
+      return;
+    } catch {
+      // Fall back to synthesized built-in progression if custom audio decode fails
+    }
+  }
 
   // Chord progressions in Hz (D minor / A minor cinematic palette)
   const progressions: Record<Exclude<MusicTrackId, 'none'>, number[][]> = {
@@ -412,21 +680,21 @@ export async function renderGameAudioBuffer(
   master.gain.value = 0.9;
   master.connect(offline.destination);
 
-  // Decode & schedule optional AI voiceover narration clips (for primary / chapter 0)
+  // Decode & schedule AI voiceover narration clips (full-game synchronized storyAnchors + fallback manual clips)
   const duckWindows: Array<{ start: number; end: number }> = [];
-  if (settings.voiceoverEnabled && settings.voiceoverClips) {
-    for (const slot of timeline.moveSlots) {
-      if (slot.chapterIndex !== 0) continue;
-      const b64 = settings.voiceoverClips[slot.ply];
-      if (!b64) continue;
+  if (settings.voiceoverEnabled) {
+    const coveredPlies = new Set<number>();
+
+    for (const anchor of timeline.storyAnchors) {
+      if (!anchor.audioBase64) continue;
       try {
-        const ab = decodeBase64AudioToArrayBuffer(b64);
+        const ab = decodeBase64AudioToArrayBuffer(anchor.audioBase64);
         const decoded = await offline.decodeAudioData(ab);
         const startAt = Math.min(
-          timeline.totalDuration - 0.2,
-          slot.moveBeginSec + 0.08
+          Math.max(0, timeline.totalDuration - 0.15),
+          Math.max(0, anchor.startSec + 0.05)
         );
-        const maxPlayDur = Math.max(0.4, timeline.totalDuration - startAt - 0.05);
+        const maxPlayDur = Math.max(0.25, timeline.totalDuration - startAt - 0.03);
         const playDur = Math.min(decoded.duration, maxPlayDur);
 
         const src = offline.createBufferSource();
@@ -438,19 +706,54 @@ export async function renderGameAudioBuffer(
         src.start(startAt, 0, playDur);
 
         duckWindows.push({ start: startAt, end: startAt + playDur });
+        for (let p = anchor.startPly; p <= anchor.endPly; p++) {
+          coveredPlies.add(p);
+        }
       } catch {
         // skip corrupted/empty clip safely
       }
     }
+
+    if (settings.voiceoverClips) {
+      for (const slot of timeline.moveSlots) {
+        if (slot.chapterIndex !== 0 || coveredPlies.has(slot.ply)) continue;
+        const b64 = settings.voiceoverClips[slot.ply];
+        if (!b64) continue;
+        try {
+          const ab = decodeBase64AudioToArrayBuffer(b64);
+          const decoded = await offline.decodeAudioData(ab);
+          const startAt = Math.min(
+            timeline.totalDuration - 0.2,
+            slot.moveBeginSec + 0.08
+          );
+          const maxPlayDur = Math.max(0.4, timeline.totalDuration - startAt - 0.05);
+          const playDur = Math.min(decoded.duration, maxPlayDur);
+
+          const src = offline.createBufferSource();
+          src.buffer = decoded;
+          const vGain = offline.createGain();
+          vGain.gain.value = 1.05;
+          src.connect(vGain);
+          vGain.connect(master);
+          src.start(startAt, 0, playDur);
+
+          duckWindows.push({ start: startAt, end: startAt + playDur });
+        } catch {
+          // skip corrupted/empty clip safely
+        }
+      }
+    }
   }
 
-  scheduleBackgroundMusic(
+  await scheduleBackgroundMusic(
     offline,
     master,
     settings.musicTrack,
     timeline.totalDuration,
     settings.musicVolume,
-    duckWindows
+    duckWindows,
+    settings.musicEnabled !== false,
+    settings.customMusicDataUrl
   );
 
   if (settings.soundEffects && settings.sfxVolume > 0.01) {
