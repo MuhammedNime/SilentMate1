@@ -79,7 +79,12 @@ jobs:
             SDKMANAGER_BIN="$ANDROID_SDK_DIR/cmdline-tools/latest/bin/sdkmanager"
           fi
 
-          chmod +x "$SDKMANAGER_BIN"
+          if [ ! -w "$ANDROID_SDK_DIR" ] && command -v sudo >/dev/null 2>&1; then
+            sudo chown -R "$(id -u):$(id -g)" "$ANDROID_SDK_DIR" || true
+          fi
+          if [ ! -x "$SDKMANAGER_BIN" ]; then
+            chmod +x "$SDKMANAGER_BIN"
+          fi
           SDKMANAGER_DIR="$(dirname "$SDKMANAGER_BIN")"
           echo "ANDROID_HOME=$ANDROID_SDK_DIR" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$ANDROID_SDK_DIR" >> "$GITHUB_ENV"
@@ -91,8 +96,8 @@ jobs:
         run: |
           set +o pipefail
           yes | sdkmanager --sdk_root="$ANDROID_HOME" --licenses >/dev/null 2>&1 || true
-          sdkmanager --sdk_root="$ANDROID_HOME" "platform-tools" "platforms;android-37" || \
-            sdkmanager --sdk_root="$ANDROID_HOME" "platform-tools" "platforms;android-36"
+          sdkmanager --sdk_root="$ANDROID_HOME" "platform-tools" "platforms;android-37" "build-tools;37.0.0" || \
+            sdkmanager --sdk_root="$ANDROID_HOME" "platform-tools" "platforms;android-36" "build-tools;36.0.0"
 
       - name: Initialize & Sync Capacitor Android
         run: |
