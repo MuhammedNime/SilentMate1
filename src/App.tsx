@@ -243,7 +243,7 @@ export default function App() {
       </div>
 
       {/* Top Bar Contract: 3 clean zones separated by gap-8 */}
-      <header className="sticky top-0 z-30 h-16 px-4 sm:px-6 border-b border-white/8 bg-[#0B0D11]/95 backdrop-blur-md flex items-center justify-between gap-8">
+      <header className="sticky top-0 z-30 min-h-16 pt-[env(safe-area-inset-top)] px-4 sm:px-6 border-b border-white/8 bg-[#0B0D11]/95 backdrop-blur-md flex items-center justify-between gap-8">
         {/* Zone 1: Brand Wordmark */}
         <div className="flex items-center gap-3 shrink-0">
           <button
@@ -353,7 +353,7 @@ export default function App() {
 
         {/* Mobile Drawer Navigation */}
         {mobileMenuOpen && (
-          <div className="fixed inset-0 top-16 z-40 lg:hidden bg-black/70 backdrop-blur-xs">
+          <div className="fixed inset-0 top-[calc(4rem+env(safe-area-inset-top))] z-40 lg:hidden bg-black/70 backdrop-blur-xs">
             <div className="w-72 h-full bg-[#0E1117] border-e border-white/10 p-4 flex flex-col justify-between">
               <div className="space-y-1">
                 {navItems.map((item) => (

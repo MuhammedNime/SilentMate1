@@ -106,7 +106,7 @@ jobs:
           fi
           npx cap sync android
 
-      - name: Apply SilentMate Launcher Icon & Theme
+      - name: Apply SilentMate Native Android Theme & Safe Area Insets
         run: |
           mkdir -p android/app/src/main/res/values
           mkdir -p android/app/src/main/res/drawable
@@ -116,6 +116,91 @@ jobs:
               <color name="ic_launcher_background">#0B0D11</color>
           </resources>
           EOF
+
+          cat << 'EOF' > android/app/src/main/res/values/styles.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <style name="AppTheme" parent="Theme.AppCompat.DayNight.DarkActionBar">
+                  <item name="colorPrimary">#0B0D11</item>
+                  <item name="colorPrimaryDark">#0B0D11</item>
+                  <item name="colorAccent">#D4A853</item>
+              </style>
+
+              <style name="AppTheme.NoActionBar" parent="Theme.AppCompat.DayNight.NoActionBar">
+                  <item name="windowActionBar">false</item>
+                  <item name="windowNoTitle">true</item>
+                  <item name="android:background">#0B0D11</item>
+                  <item name="android:windowBackground">#0B0D11</item>
+                  <item name="android:statusBarColor">#0B0D11</item>
+                  <item name="android:navigationBarColor">#0B0D11</item>
+              </style>
+
+              <style name="AppTheme.NoActionBarLaunch" parent="Theme.SplashScreen">
+                  <item name="android:background">@drawable/splash</item>
+                  <item name="android:windowBackground">#0B0D11</item>
+                  <item name="android:statusBarColor">#0B0D11</item>
+                  <item name="android:navigationBarColor">#0B0D11</item>
+              </style>
+          </resources>
+          EOF
+
+          mkdir -p android/app/src/main/java/com/silentmate/studio
+          cat << 'EOF' > android/app/src/main/java/com/silentmate/studio/MainActivity.java
+          package com.silentmate.studio;
+
+          import android.graphics.Color;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.view.Window;
+          import androidx.activity.EdgeToEdge;
+          import androidx.activity.SystemBarStyle;
+          import androidx.core.graphics.Insets;
+          import androidx.core.view.ViewCompat;
+          import androidx.core.view.WindowCompat;
+          import androidx.core.view.WindowInsetsCompat;
+          import androidx.core.view.WindowInsetsControllerCompat;
+          import com.getcapacitor.BridgeActivity;
+
+          public class MainActivity extends BridgeActivity {
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {
+                  super.onCreate(savedInstanceState);
+                  int obsidian = Color.parseColor("#0B0D11");
+                  EdgeToEdge.enable(
+                      this,
+                      SystemBarStyle.dark(obsidian),
+                      SystemBarStyle.dark(obsidian)
+                  );
+
+                  Window window = getWindow();
+                  window.getDecorView().setBackgroundColor(obsidian);
+                  WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(window, window.getDecorView());
+                  if (controller != null) {
+                      controller.setAppearanceLightStatusBars(false);
+                      controller.setAppearanceLightNavigationBars(false);
+                  }
+
+                  final View content = findViewById(android.R.id.content);
+                  if (content != null) {
+                      ViewCompat.setOnApplyWindowInsetsListener(content, (v, windowInsets) -> {
+                          Insets systemBars = windowInsets.getInsets(
+                              WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()
+                          );
+                          Insets ime = windowInsets.getInsets(WindowInsetsCompat.Type.ime());
+                          int bottomPadding = Math.max(systemBars.bottom, ime.bottom);
+                          v.setPadding(systemBars.left, systemBars.top, systemBars.right, bottomPadding);
+                          return WindowInsetsCompat.CONSUMED;
+                      });
+                      ViewCompat.requestApplyInsets(content);
+                  }
+              }
+          }
+          EOF
+
+          if [ -f android/app/src/main/AndroidManifest.xml ] && ! grep -q "windowSoftInputMode" android/app/src/main/AndroidManifest.xml; then
+            sed -i 's/android:exported="true"/android:exported="true"\n            android:windowSoftInputMode="adjustResize"/' android/app/src/main/AndroidManifest.xml
+          fi
+
           for dir in mipmap-mdpi mipmap-hdpi mipmap-xhdpi mipmap-xxhdpi mipmap-xxxhdpi; do
             mkdir -p "android/app/src/main/res/$dir"
             cp public/pwa-512x512.png "android/app/src/main/res/$dir/ic_launcher.png"

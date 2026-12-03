@@ -37,7 +37,6 @@ export async function initAndroidShell(): Promise<void> {
 
   if (isNativeAndroid()) {
     try {
-      await StatusBar.setOverlaysWebView({ overlay: false });
       await StatusBar.setStyle({ style: Style.Dark });
       await StatusBar.setBackgroundColor({ color: '#0B0D11' });
     } catch {

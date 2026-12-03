@@ -24,6 +24,10 @@ const config: CapacitorConfig = {
       style: 'DARK',
       backgroundColor: '#0B0D11',
     },
+    SystemBars: {
+      insetsHandling: 'disable',
+      style: 'DARK',
+    },
   },
 };
 
