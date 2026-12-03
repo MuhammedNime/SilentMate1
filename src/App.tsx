@@ -37,6 +37,7 @@ import {
   triggerHaptic,
 } from './services/androidNativeService';
 import { parsePgnOrFen } from './services/chessService';
+import { findLocalPlayerPortrait } from './services/playerPortraitService';
 import {
   DEFAULT_APP_SETTINGS,
   clearAllStudioData,
@@ -76,6 +77,8 @@ export default function App() {
       whiteRating: INITIAL_PARSED.headers.WhiteElo,
       blackRating: INITIAL_PARSED.headers.BlackElo,
       tournamentName: INITIAL_PARSED.headers.Event,
+      whiteAvatarUrl: findLocalPlayerPortrait(INITIAL_PARSED.headers.White)?.imageUrl,
+      blackAvatarUrl: findLocalPlayerPortrait(INITIAL_PARSED.headers.Black)?.imageUrl,
     })
   );
 
@@ -152,6 +155,8 @@ export default function App() {
     const base = templateId
       ? createSettingsFromTemplate(templateId)
       : { ...videoSettings };
+    const whiteMatched = findLocalPlayerPortrait(game.headers.White)?.imageUrl;
+    const blackMatched = findLocalPlayerPortrait(game.headers.Black)?.imageUrl;
     setVideoSettings({
       ...base,
       videoTitle: game.title,
@@ -160,6 +165,10 @@ export default function App() {
       whiteRating: game.headers.WhiteElo,
       blackRating: game.headers.BlackElo,
       tournamentName: game.headers.Event,
+      whiteAvatarUrl:
+        isDifferentGame || !base.whiteAvatarUrl ? whiteMatched : base.whiteAvatarUrl,
+      blackAvatarUrl:
+        isDifferentGame || !base.blackAvatarUrl ? blackMatched : base.blackAvatarUrl,
       playlist: undefined,
       moveAnnotations: isDifferentGame ? {} : base.moveAnnotations,
     });
@@ -178,6 +187,8 @@ export default function App() {
       whiteRating: primary.headers.WhiteElo,
       blackRating: primary.headers.BlackElo,
       tournamentName: primary.headers.Event,
+      whiteAvatarUrl: findLocalPlayerPortrait(primary.headers.White)?.imageUrl,
+      blackAvatarUrl: findLocalPlayerPortrait(primary.headers.Black)?.imageUrl,
       playlist: games.map((g, idx) => ({
         id: `${g.id}_${idx}`,
         title: g.title,

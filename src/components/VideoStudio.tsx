@@ -69,6 +69,12 @@ import {
   suggestBestClipRange,
 } from '../services/autoDirectorService';
 import { parsePgnOrFen, splitMultiplePgns } from '../services/chessService';
+import {
+  CHESS_PLAYERS_COUNT,
+  findLocalPlayerPortrait,
+  isAutoMatchedPortraitUrl,
+  resolvePlayerPortraitUrl,
+} from '../services/playerPortraitService';
 import { StockfishEngine, analyzeFullGameWithStockfish } from '../services/stockfishService';
 import {
   deleteBrandPreset,
@@ -249,7 +255,58 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
     settings.logoDataUrl,
     settings.whiteAvatarUrl,
     settings.blackAvatarUrl,
+    settings.whiteName,
+    settings.blackName,
+    settings.playlist?.length,
   ]);
+
+  // Background fallback portrait lookup for unlisted players / online usernames
+  const latestSettingsRef = useRef(settings);
+  latestSettingsRef.current = settings;
+  const attemptedRemoteNamesRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    const wName = settings.whiteName.trim();
+    const bName = settings.blackName.trim();
+    const needWhite =
+      wName.length >= 3 &&
+      !settings.whiteAvatarUrl &&
+      !findLocalPlayerPortrait(wName) &&
+      !attemptedRemoteNamesRef.current.has(`w:${wName.toLowerCase()}`);
+    const needBlack =
+      bName.length >= 3 &&
+      !settings.blackAvatarUrl &&
+      !findLocalPlayerPortrait(bName) &&
+      !attemptedRemoteNamesRef.current.has(`b:${bName.toLowerCase()}`);
+
+    if (!needWhite && !needBlack) return;
+    let cancelled = false;
+    const timer = setTimeout(async () => {
+      if (needWhite) attemptedRemoteNamesRef.current.add(`w:${wName.toLowerCase()}`);
+      if (needBlack) attemptedRemoteNamesRef.current.add(`b:${bName.toLowerCase()}`);
+      const [wUrl, bUrl] = await Promise.all([
+        needWhite ? resolvePlayerPortraitUrl(wName) : Promise.resolve(null),
+        needBlack ? resolvePlayerPortraitUrl(bName) : Promise.resolve(null),
+      ]);
+      if (cancelled) return;
+      const cur = latestSettingsRef.current;
+      const patch: Partial<VideoSettings> = {};
+      if (wUrl && cur.whiteName.trim() === wName && !cur.whiteAvatarUrl) {
+        patch.whiteAvatarUrl = wUrl;
+      }
+      if (bUrl && cur.blackName.trim() === bName && !cur.blackAvatarUrl) {
+        patch.blackAvatarUrl = bUrl;
+      }
+      if (Object.keys(patch).length > 0) {
+        onSettingsChange({ ...cur, ...patch });
+      }
+    }, 450);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [settings.whiteName, settings.blackName, settings.whiteAvatarUrl, settings.blackAvatarUrl]);
 
   useEffect(() => {
     getAllBrandPresets().then(setBrandPresets).catch(() => {});
@@ -993,6 +1050,8 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
           whiteRating: first.headers.WhiteElo,
           blackRating: first.headers.BlackElo,
           tournamentName: first.headers.Event,
+          whiteAvatarUrl: findLocalPlayerPortrait(first.headers.White)?.imageUrl,
+          blackAvatarUrl: findLocalPlayerPortrait(first.headers.Black)?.imageUrl,
         });
         setCurrentTime(0);
         setIsPlaying(false);
@@ -1018,6 +1077,8 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
       whiteRating: g.headers.WhiteElo,
       blackRating: g.headers.BlackElo,
       tournamentName: g.headers.Event,
+      whiteAvatarUrl: findLocalPlayerPortrait(g.headers.White)?.imageUrl,
+      blackAvatarUrl: findLocalPlayerPortrait(g.headers.Black)?.imageUrl,
     });
     setCurrentTime(0);
     setIsPlaying(false);
@@ -1255,6 +1316,8 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
       whiteRating: first.headers.WhiteElo,
       blackRating: first.headers.BlackElo,
       tournamentName: 'Viral Chess Traps Pack',
+      whiteAvatarUrl: findLocalPlayerPortrait(first.headers.White)?.imageUrl,
+      blackAvatarUrl: findLocalPlayerPortrait(first.headers.Black)?.imageUrl,
       viralHookEnabled: true,
       viralHookText: '3 CHESS TRAPS THAT END THE GAME IN 8 MOVES!!',
       ghostReplayEnabled: true,
@@ -1815,6 +1878,8 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
                           whiteRating: parsed.game.headers.WhiteElo,
                           blackRating: parsed.game.headers.BlackElo,
                           tournamentName: parsed.game.headers.Event,
+                          whiteAvatarUrl: findLocalPlayerPortrait(parsed.game.headers.White)?.imageUrl,
+                          blackAvatarUrl: findLocalPlayerPortrait(parsed.game.headers.Black)?.imageUrl,
                         });
                         setCurrentTime(0);
                       }
@@ -1933,7 +1998,17 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
                     <input
                       type="text"
                       value={settings.whiteName}
-                      onChange={(e) => onSettingsChange({ ...settings, whiteName: e.target.value })}
+                      onChange={(e) => {
+                        const nextName = e.target.value;
+                        const matched = findLocalPlayerPortrait(nextName);
+                        onSettingsChange({
+                          ...settings,
+                          whiteName: nextName,
+                          ...(isAutoMatchedPortraitUrl(settings.whiteAvatarUrl)
+                            ? { whiteAvatarUrl: matched?.imageUrl }
+                            : {}),
+                        });
+                      }}
                       className="w-full rounded-lg bg-[#0B0D11] border border-white/12 px-3 py-2 text-xs text-white focus:border-[#D4A853] focus:outline-none"
                     />
                   </div>
@@ -1954,7 +2029,17 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
                     <input
                       type="text"
                       value={settings.blackName}
-                      onChange={(e) => onSettingsChange({ ...settings, blackName: e.target.value })}
+                      onChange={(e) => {
+                        const nextName = e.target.value;
+                        const matched = findLocalPlayerPortrait(nextName);
+                        onSettingsChange({
+                          ...settings,
+                          blackName: nextName,
+                          ...(isAutoMatchedPortraitUrl(settings.blackAvatarUrl)
+                            ? { blackAvatarUrl: matched?.imageUrl }
+                            : {}),
+                        });
+                      }}
                       className="w-full rounded-lg bg-[#0B0D11] border border-white/12 px-3 py-2 text-xs text-white focus:border-[#D4A853] focus:outline-none"
                     />
                   </div>
@@ -2117,58 +2202,93 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
 
                 {/* Player Portrait Photos */}
                 <div className="rounded-xl bg-[#0B0D11] border border-white/10 p-3.5 space-y-2.5">
-                  <div className="flex items-center gap-2 text-xs font-bold text-white">
-                    <Camera className="w-3.5 h-3.5 text-[#D4A853]" />
-                    <span>{t.studio.playerAvatarsTitle}</span>
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div className="flex items-center gap-2 text-xs font-bold text-white">
+                        <Camera className="w-3.5 h-3.5 text-[#D4A853]" />
+                        <span>{t.studio.playerAvatarsTitle}</span>
+                      </div>
+                      <p className="text-[10px] text-gray-400 mt-0.5">
+                        {lang === 'ar'
+                          ? `قاعدة بيانات ${CHESS_PLAYERS_COUNT} لاعب شطرنج عالمي تتعرف على الاسم تلقائياً`
+                          : `${CHESS_PLAYERS_COUNT}+ grandmasters & champions matched automatically`}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const [wUrl, bUrl] = await Promise.all([
+                          resolvePlayerPortraitUrl(settings.whiteName),
+                          resolvePlayerPortraitUrl(settings.blackName),
+                        ]);
+                        onSettingsChange({
+                          ...settings,
+                          whiteAvatarUrl: wUrl ?? undefined,
+                          blackAvatarUrl: bUrl ?? undefined,
+                        });
+                      }}
+                      className="px-2.5 py-1.5 rounded-lg bg-[#D4A853]/15 hover:bg-[#D4A853]/25 border border-[#D4A853]/35 text-[10px] font-semibold text-[#D4A853] shrink-0 cursor-pointer"
+                    >
+                      {t.studio.playerAvatarsAutoBtn}
+                    </button>
                   </div>
                   <div className="grid grid-cols-2 gap-2.5">
                     {(
                       [
-                        ['whiteAvatarUrl', t.studio.uploadWhitePhoto, settings.whiteAvatarUrl],
-                        ['blackAvatarUrl', t.studio.uploadBlackPhoto, settings.blackAvatarUrl],
+                        ['whiteAvatarUrl', t.studio.uploadWhitePhoto, settings.whiteAvatarUrl, settings.whiteName],
+                        ['blackAvatarUrl', t.studio.uploadBlackPhoto, settings.blackAvatarUrl, settings.blackName],
                       ] as const
-                    ).map(([fieldKey, btnLabel, previewUrl]) => (
-                      <div key={fieldKey} className="flex items-center gap-2 p-2 rounded-lg bg-[#12151C] border border-white/8">
-                        {previewUrl ? (
-                          <img
-                            src={previewUrl}
-                            alt={btnLabel}
-                            className="w-9 h-9 rounded-full object-cover border border-[#D4A853]"
-                          />
-                        ) : (
-                          <div className="w-9 h-9 rounded-full bg-white/8 flex items-center justify-center text-gray-400">
-                            <Camera className="w-4 h-4" />
-                          </div>
-                        )}
-                        <div className="flex-1 min-w-0">
-                          <label className="block text-[11px] font-semibold text-[#D4A853] hover:underline cursor-pointer truncate">
-                            <span>{btnLabel}</span>
-                            <input
-                              type="file"
-                              accept="image/*"
-                              className="hidden"
-                              onChange={(e) => {
-                                const file = e.target.files?.[0];
-                                if (file) {
-                                  handleImageUpload(file, 256, false, (dataUrl) => {
-                                    onSettingsChange({ ...settings, [fieldKey]: dataUrl });
-                                  });
-                                }
-                              }}
+                    ).map(([fieldKey, btnLabel, previewUrl, playerName]) => {
+                      const localHit = findLocalPlayerPortrait(playerName);
+                      const isAuto = Boolean(previewUrl && !previewUrl.startsWith('data:'));
+                      return (
+                        <div key={fieldKey} className="flex items-center gap-2 p-2 rounded-lg bg-[#12151C] border border-white/8">
+                          {previewUrl ? (
+                            <img
+                              src={previewUrl}
+                              alt={btnLabel}
+                              className="w-9 h-9 rounded-full object-cover border border-[#D4A853] shrink-0"
                             />
-                          </label>
-                          {previewUrl && (
-                            <button
-                              type="button"
-                              onClick={() => onSettingsChange({ ...settings, [fieldKey]: undefined })}
-                              className="text-[10px] text-red-400 hover:underline cursor-pointer"
-                            >
-                              {t.studio.removeLogo}
-                            </button>
+                          ) : (
+                            <div className="w-9 h-9 rounded-full bg-white/8 flex items-center justify-center text-gray-400 shrink-0">
+                              <Camera className="w-4 h-4" />
+                            </div>
                           )}
+                          <div className="flex-1 min-w-0">
+                            <label className="block text-[11px] font-semibold text-[#D4A853] hover:underline cursor-pointer truncate">
+                              <span>{btnLabel}</span>
+                              <input
+                                type="file"
+                                accept="image/*"
+                                className="hidden"
+                                onChange={(e) => {
+                                  const file = e.target.files?.[0];
+                                  if (file) {
+                                    handleImageUpload(file, 256, false, (dataUrl) => {
+                                      onSettingsChange({ ...settings, [fieldKey]: dataUrl });
+                                    });
+                                  }
+                                }}
+                              />
+                            </label>
+                            {isAuto && (
+                              <p className="text-[9px] text-emerald-400 truncate">
+                                {localHit ? localHit.name : t.studio.playerAvatarsMatched}
+                              </p>
+                            )}
+                            {previewUrl && (
+                              <button
+                                type="button"
+                                onClick={() => onSettingsChange({ ...settings, [fieldKey]: undefined })}
+                                className="text-[10px] text-red-400 hover:underline cursor-pointer"
+                              >
+                                {t.studio.removeLogo}
+                              </button>
+                            )}
+                          </div>
                         </div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
 

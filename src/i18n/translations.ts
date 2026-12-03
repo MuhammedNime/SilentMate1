@@ -152,6 +152,9 @@ export interface Translations {
     logoSize: string;
     logoDriftSpeed: string;
     playerAvatarsTitle: string;
+    playerAvatarsAutoHint: string;
+    playerAvatarsAutoBtn: string;
+    playerAvatarsMatched: string;
     uploadWhitePhoto: string;
     uploadBlackPhoto: string;
     voiceoverTitle: string;
@@ -438,6 +441,9 @@ export const TRANSLATIONS: Record<Language, Translations> = {
       logoSize: 'Size',
       logoDriftSpeed: 'Float Speed',
       playerAvatarsTitle: 'Player Portrait Photos',
+      playerAvatarsAutoHint: 'Auto-matches 660+ world champions & GMs from name',
+      playerAvatarsAutoBtn: 'Auto-Match',
+      playerAvatarsMatched: 'Auto-matched',
       uploadWhitePhoto: 'White Photo',
       uploadBlackPhoto: 'Black Photo',
       voiceoverTitle: 'Gemini AI Voiceover Studio',
@@ -722,6 +728,9 @@ export const TRANSLATIONS: Record<Language, Translations> = {
       logoSize: 'حجم الشعار',
       logoDriftSpeed: 'سرعة التجول',
       playerAvatarsTitle: 'صور اللاعبين الشخصية',
+      playerAvatarsAutoHint: 'تعرّف تلقائي على +660 لاعب عالمي حسب الاسم',
+      playerAvatarsAutoBtn: 'تطابق تلقائي',
+      playerAvatarsMatched: 'صورة تلقائية',
       uploadWhitePhoto: 'صورة الأبيض',
       uploadBlackPhoto: 'صورة الأسود',
       voiceoverTitle: 'استوديو التعليق الصوتي من جميني AI',

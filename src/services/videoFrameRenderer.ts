@@ -13,6 +13,7 @@ import type {
 import { computeCapturedAndMaterial, evalToWhitePercent, formatEval, type MaterialSymbol } from './chessService';
 import { computeGameAnalysisSummary } from './moveExplanationService';
 import { drawChessPieceOnCanvas, type PieceColor, type PieceType } from './pieceRenderer';
+import { findLocalPlayerPortrait } from './playerPortraitService';
 
 export interface LoadedVideoAssets {
   bgImage: HTMLImageElement | null;
@@ -667,11 +668,27 @@ export function prepareTransparentLogoSource(
 export async function preloadVideoAssets(settings: VideoSettings): Promise<LoadedVideoAssets> {
   const bg = BACKGROUNDS[settings.backgroundId];
   const bgUrl = settings.customBgDataUrl || bg?.imageUrl;
+  const whiteUrl =
+    settings.whiteAvatarUrl || findLocalPlayerPortrait(settings.whiteName)?.imageUrl;
+  const blackUrl =
+    settings.blackAvatarUrl || findLocalPlayerPortrait(settings.blackName)?.imageUrl;
+
+  const extraUrls = new Set<string>();
+  if (settings.playlist) {
+    for (const ch of settings.playlist) {
+      const w = findLocalPlayerPortrait(ch.game.headers.White)?.imageUrl;
+      const b = findLocalPlayerPortrait(ch.game.headers.Black)?.imageUrl;
+      if (w) extraUrls.add(w);
+      if (b) extraUrls.add(b);
+    }
+  }
+
   const [bgImage, logoImage, whiteAvatar, blackAvatar] = await Promise.all([
     loadImageCached(bgUrl),
     loadImageCached(normalizeLogoUrl(settings.logoDataUrl)),
-    loadImageCached(settings.whiteAvatarUrl),
-    loadImageCached(settings.blackAvatarUrl),
+    loadImageCached(whiteUrl),
+    loadImageCached(blackUrl),
+    ...Array.from(extraUrls).map((u) => loadImageCached(u)),
   ]);
   return { bgImage, logoImage, whiteAvatar, blackAvatar };
 }
@@ -2379,12 +2396,25 @@ export function renderVideoFrame(
   const dispWhiteRating = maskElo ? '???' : rawWhiteRating;
   const dispBlackRating = maskElo ? '???' : rawBlackRating;
 
+  const chapterWhiteUrl = isMultiGame
+    ? findLocalPlayerPortrait(rawWhiteName)?.imageUrl
+    : undefined;
+  const chapterBlackUrl = isMultiGame
+    ? findLocalPlayerPortrait(rawBlackName)?.imageUrl
+    : undefined;
+  const resolvedWhiteAvatar =
+    (chapterWhiteUrl ? imageCache.get(chapterWhiteUrl) || null : null) ||
+    (isMultiGame && rawWhiteName !== settings.whiteName ? null : assets.whiteAvatar);
+  const resolvedBlackAvatar =
+    (chapterBlackUrl ? imageCache.get(chapterBlackUrl) || null : null) ||
+    (isMultiGame && rawBlackName !== settings.blackName ? null : assets.blackAvatar);
+
   const topPlayer = settings.boardFlipped
     ? {
         name: dispWhiteName,
         rating: dispWhiteRating,
         isWhite: true,
-        avatar: maskElo ? null : assets.whiteAvatar,
+        avatar: maskElo ? null : resolvedWhiteAvatar,
         clock: whiteClock,
         captured: material?.capturedByWhite || [],
         matAdv: material?.whiteAdv || 0,
@@ -2393,7 +2423,7 @@ export function renderVideoFrame(
         name: dispBlackName,
         rating: dispBlackRating,
         isWhite: false,
-        avatar: maskElo ? null : assets.blackAvatar,
+        avatar: maskElo ? null : resolvedBlackAvatar,
         clock: blackClock,
         captured: material?.capturedByBlack || [],
         matAdv: material?.blackAdv || 0,
@@ -2403,7 +2433,7 @@ export function renderVideoFrame(
         name: dispBlackName,
         rating: dispBlackRating,
         isWhite: false,
-        avatar: maskElo ? null : assets.blackAvatar,
+        avatar: maskElo ? null : resolvedBlackAvatar,
         clock: blackClock,
         captured: material?.capturedByBlack || [],
         matAdv: material?.blackAdv || 0,
@@ -2412,7 +2442,7 @@ export function renderVideoFrame(
         name: dispWhiteName,
         rating: dispWhiteRating,
         isWhite: true,
-        avatar: maskElo ? null : assets.whiteAvatar,
+        avatar: maskElo ? null : resolvedWhiteAvatar,
         clock: whiteClock,
         captured: material?.capturedByWhite || [],
         matAdv: material?.whiteAdv || 0,

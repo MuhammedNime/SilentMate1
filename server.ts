@@ -382,6 +382,101 @@ async function startServer() {
     }
   });
 
+  const portraitLookupCache = new Map<string, string | null>();
+
+  app.get('/api/player-portrait', async (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    try {
+      const rawName = typeof req.query.name === 'string' ? req.query.name.trim().slice(0, 80) : '';
+      if (!rawName || rawName.length < 2) {
+        return res.status(400).json({ error: 'Valid player name is required.' });
+      }
+      const cacheKey = rawName.toLowerCase();
+      if (portraitLookupCache.has(cacheKey)) {
+        return res.json({ imageUrl: portraitLookupCache.get(cacheKey) ?? null });
+      }
+
+      const setCache = (val: string | null) => {
+        if (portraitLookupCache.size > 500) {
+          const firstKey = portraitLookupCache.keys().next().value;
+          if (firstKey) portraitLookupCache.delete(firstKey);
+        }
+        portraitLookupCache.set(cacheKey, val);
+      };
+
+      const cleaned = rawName.includes(',')
+        ? rawName
+            .split(',')
+            .map((p) => p.trim())
+            .reverse()
+            .join(' ')
+        : rawName;
+
+      // 1. Try Wikipedia (en first, then ar if Arabic text)
+      const isArabic = /[\u0600-\u06FF]/.test(cleaned);
+      const wikiHost = isArabic ? 'ar.wikipedia.org' : 'en.wikipedia.org';
+      const searchUrl = `https://${wikiHost}/w/api.php?action=query&generator=search&gsrsearch=${encodeURIComponent(
+        isArabic ? `${cleaned} شطرنج` : `${cleaned} chess player`
+      )}&gsrlimit=3&prop=pageimages|description&pithumbsize=330&format=json`;
+
+      const wikiRes = await fetch(searchUrl, {
+        headers: { 'User-Agent': 'SilentMate-Chess-Studio/1.0' },
+        signal: AbortSignal.timeout(6000),
+      });
+      if (wikiRes.ok) {
+        const wikiData = (await wikiRes.json()) as {
+          query?: {
+            pages?: Record<
+              string,
+              {
+                index?: number;
+                title?: string;
+                description?: string;
+                thumbnail?: { source?: string };
+              }
+            >;
+          };
+        };
+        const pages = Object.values(wikiData.query?.pages || {}).sort(
+          (a, b) => (a.index ?? 99) - (b.index ?? 99)
+        );
+        for (const p of pages) {
+          const desc = (p.description || '').toLowerCase();
+          const isChessBio =
+            /chess|grandmaster|master|شطرنج|لاعب/.test(desc) || pages.length === 1;
+          if (isChessBio && p.thumbnail?.source) {
+            const cleanUrl = p.thumbnail.source.split('?')[0];
+            setCache(cleanUrl);
+            return res.json({ imageUrl: cleanUrl, source: wikiHost });
+          }
+        }
+      }
+
+      // 2. Fallback to Chess.com public player profile if valid username handle
+      if (/^[a-zA-Z0-9_-]{2,40}$/.test(rawName)) {
+        const ccRes = await fetch(
+          `https://api.chess.com/pub/player/${encodeURIComponent(rawName.toLowerCase())}`,
+          {
+            headers: { Accept: 'application/json', 'User-Agent': 'SilentMate-Chess-Studio/1.0' },
+            signal: AbortSignal.timeout(5000),
+          }
+        );
+        if (ccRes.ok) {
+          const ccData = (await ccRes.json()) as { avatar?: string };
+          if (ccData.avatar && ccData.avatar.startsWith('https://')) {
+            setCache(ccData.avatar);
+            return res.json({ imageUrl: ccData.avatar, source: 'chess.com' });
+          }
+        }
+      }
+
+      setCache(null);
+      return res.json({ imageUrl: null });
+    } catch {
+      return res.json({ imageUrl: null });
+    }
+  });
+
   app.options('/api/tts', (_req, res) => {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
