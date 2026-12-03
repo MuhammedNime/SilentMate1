@@ -648,7 +648,7 @@ export function createSettingsFromTemplate(
     channelWatermark: '@SilentMate',
     captionBgStyle: 'dark',
     captionPlacement: 'panel',
-    logoDataUrl: '/src/assets/images/silentmate_logo_1796292746838.jpg',
+    logoDataUrl: '/src/assets/images/silentmate_logo_transparent.png',
     logoMode: 'floating',
     logoOpacity: 0.52,
     logoSize: 80,

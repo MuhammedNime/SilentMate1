@@ -2127,9 +2127,13 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
                     <div className="flex items-center gap-3">
                       {settings.logoDataUrl && (
                         <img
-                          src={settings.logoDataUrl}
+                          src={
+                            settings.logoDataUrl.includes('silentmate_logo_1796292746838.jpg')
+                              ? '/src/assets/images/silentmate_logo_transparent.png'
+                              : settings.logoDataUrl
+                          }
                           alt="Logo"
-                          className="w-11 h-11 rounded-lg object-contain bg-white/5 p-1 border border-white/15"
+                          className="w-11 h-11 rounded-lg object-contain p-1 border border-white/15"
                         />
                       )}
                       <label className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white/10 hover:bg-white/18 text-white text-xs font-semibold cursor-pointer">

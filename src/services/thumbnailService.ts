@@ -2,7 +2,11 @@ import { Chess } from 'chess.js';
 import { BACKGROUNDS, BOARD_THEMES, VIDEO_TEMPLATES } from '../data/themesAndTemplates';
 import type { Language, ParsedGame, VideoSettings } from '../types/chess';
 import { drawChessPieceOnCanvas, type PieceColor, type PieceType } from './pieceRenderer';
-import { getClassificationBadge, preloadVideoAssets } from './videoFrameRenderer';
+import {
+  getClassificationBadge,
+  preloadVideoAssets,
+  prepareTransparentLogoSource,
+} from './videoFrameRenderer';
 
 export interface ThumbnailOptions {
   highlightPly?: number;
@@ -334,14 +338,15 @@ export async function generateThumbnailDataUrl(
     }
   }
 
-  // Optional custom logo badge in corner
+  // Optional custom logo badge in corner (transparent background)
   if (assets.logoImage) {
+    const logoSource = prepareTransparentLogoSource(assets.logoImage);
     const lSize = 68 * scale;
-    const ratio = assets.logoImage.width / Math.max(1, assets.logoImage.height);
+    const ratio = logoSource.width / Math.max(1, logoSource.height);
     const lw = ratio >= 1 ? lSize : lSize * ratio;
     const lh = ratio >= 1 ? lSize / ratio : lSize;
-    ctx.globalAlpha = 0.85;
-    ctx.drawImage(assets.logoImage, width - lw - 28 * scale, 24 * scale, lw, lh);
+    ctx.globalAlpha = 0.88;
+    ctx.drawImage(logoSource, width - lw - 28 * scale, 24 * scale, lw, lh);
   }
   ctx.restore();
 

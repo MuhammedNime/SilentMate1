@@ -385,12 +385,143 @@ function loadImageCached(src?: string): Promise<HTMLImageElement | null> {
   });
 }
 
+function normalizeLogoUrl(src?: string): string | undefined {
+  if (!src) return src;
+  if (src.includes('silentmate_logo_1796292746838.jpg')) {
+    return '/src/assets/images/silentmate_logo_transparent.png';
+  }
+  return src;
+}
+
+const LOGO_TRANSPARENT_CACHE = new WeakMap<HTMLImageElement, HTMLCanvasElement | HTMLImageElement>();
+
+export function prepareTransparentLogoSource(
+  img: HTMLImageElement
+): HTMLCanvasElement | HTMLImageElement {
+  const cached = LOGO_TRANSPARENT_CACHE.get(img);
+  if (cached) return cached;
+  if (typeof document === 'undefined' || !img.width || !img.height) {
+    return img;
+  }
+
+  try {
+    const w = img.width;
+    const h = img.height;
+    const canvas = document.createElement('canvas');
+    canvas.width = w;
+    canvas.height = h;
+    const octx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!octx) return img;
+    octx.drawImage(img, 0, 0);
+
+    const imgData = octx.getImageData(0, 0, w, h);
+    const data = imgData.data;
+
+    const corners = [
+      0,
+      (w - 1) * 4,
+      (h - 1) * w * 4,
+      ((h - 1) * w + (w - 1)) * 4,
+    ];
+
+    // If logo already contains transparent corners, keep original untouched
+    for (const idx of corners) {
+      if (data[idx + 3] < 235) {
+        LOGO_TRANSPARENT_CACHE.set(img, img);
+        return img;
+      }
+    }
+
+    // Detect uniform dark or light solid background from all 4 corners
+    let minR = 255, minG = 255, minB = 255;
+    let maxR = 0, maxG = 0, maxB = 0;
+    let sumR = 0, sumG = 0, sumB = 0;
+    for (const idx of corners) {
+      const r = data[idx];
+      const g = data[idx + 1];
+      const b = data[idx + 2];
+      minR = Math.min(minR, r);
+      minG = Math.min(minG, g);
+      minB = Math.min(minB, b);
+      maxR = Math.max(maxR, r);
+      maxG = Math.max(maxG, g);
+      maxB = Math.max(maxB, b);
+      sumR += r;
+      sumG += g;
+      sumB += b;
+    }
+
+    const spread = Math.max(maxR - minR, maxG - minG, maxB - minB);
+    const avgR = sumR / 4;
+    const avgG = sumG / 4;
+    const avgB = sumB / 4;
+    const isDarkBg = Math.max(avgR, avgG, avgB) <= 72;
+    const isLightBg = Math.min(avgR, avgG, avgB) >= 210;
+
+    if (spread > 44 || (!isDarkBg && !isLightBg)) {
+      LOGO_TRANSPARENT_CACHE.set(img, img);
+      return img;
+    }
+
+    let minX = w, minY = h, maxX = -1, maxY = -1;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const i = (y * w + x) * 4;
+        const dr = data[i] - avgR;
+        const dg = data[i + 1] - avgG;
+        const db = data[i + 2] - avgB;
+        const dist = Math.hypot(dr, dg, db);
+        let alpha = data[i + 3];
+        if (dist < 26) {
+          alpha = 0;
+        } else if (dist < 66) {
+          alpha = Math.round(alpha * ((dist - 26) / 40));
+        }
+        data[i + 3] = alpha;
+        if (alpha > 10) {
+          if (x < minX) minX = x;
+          if (y < minY) minY = y;
+          if (x > maxX) maxX = x;
+          if (y > maxY) maxY = y;
+        }
+      }
+    }
+
+    if (maxX <= minX || maxY <= minY) {
+      LOGO_TRANSPARENT_CACHE.set(img, img);
+      return img;
+    }
+
+    octx.putImageData(imgData, 0, 0);
+    const pad = 4;
+    const cx = Math.max(0, minX - pad);
+    const cy = Math.max(0, minY - pad);
+    const cw = Math.min(w - cx, maxX - minX + 1 + pad * 2);
+    const ch = Math.min(h - cy, maxY - minY + 1 + pad * 2);
+
+    const trimmed = document.createElement('canvas');
+    trimmed.width = cw;
+    trimmed.height = ch;
+    const tctx = trimmed.getContext('2d');
+    if (tctx) {
+      tctx.drawImage(canvas, cx, cy, cw, ch, 0, 0, cw, ch);
+      LOGO_TRANSPARENT_CACHE.set(img, trimmed);
+      return trimmed;
+    }
+    LOGO_TRANSPARENT_CACHE.set(img, canvas);
+    return canvas;
+  } catch {
+    LOGO_TRANSPARENT_CACHE.set(img, img);
+    return img;
+  }
+}
+
 export async function preloadVideoAssets(settings: VideoSettings): Promise<LoadedVideoAssets> {
   const bg = BACKGROUNDS[settings.backgroundId];
   const bgUrl = settings.customBgDataUrl || bg?.imageUrl;
   const [bgImage, logoImage, whiteAvatar, blackAvatar] = await Promise.all([
     loadImageCached(bgUrl),
-    loadImageCached(settings.logoDataUrl),
+    loadImageCached(normalizeLogoUrl(settings.logoDataUrl)),
     loadImageCached(settings.whiteAvatarUrl),
     loadImageCached(settings.blackAvatarUrl),
   ]);
@@ -844,11 +975,12 @@ function drawCustomLogo(
 
   const opacity = Math.max(0.1, Math.min(1, settings.logoOpacity ?? 0.52));
   const maxSize = Math.max(28, Math.min(200, settings.logoSize ?? 80)) * scale;
+  const logoSource = logoImg ? prepareTransparentLogoSource(logoImg) : null;
 
   let drawW = maxSize;
   let drawH = maxSize * 0.42;
-  if (logoImg) {
-    const ratio = logoImg.width / Math.max(1, logoImg.height);
+  if (logoSource) {
+    const ratio = logoSource.width / Math.max(1, logoSource.height);
     if (ratio >= 1) {
       drawW = maxSize;
       drawH = maxSize / ratio;
@@ -870,14 +1002,14 @@ function drawCustomLogo(
 
   if (mode === 'floating') {
     const speed = Math.max(0.15, Math.min(2.6, settings.logoDriftSpeed ?? 0.9));
-    const freq = 0.44 * speed;
-    const pad = Math.round(14 * scale);
-    const minX = boardX + pad;
-    const maxX = Math.max(minX, boardX + boardSize - drawW - pad);
-    const minY = boardY + pad;
-    const maxY = Math.max(minY, boardY + boardSize - drawH - pad);
-    const nx = 0.5 + 0.46 * Math.sin(timeSec * freq + 0.5);
-    const ny = 0.5 + 0.46 * Math.cos(timeSec * freq * 0.71 + 1.2);
+    const freq = 0.42 * speed;
+    const pad = Math.round(18 * scale);
+    const minX = pad;
+    const maxX = Math.max(minX, width - drawW - pad);
+    const minY = pad;
+    const maxY = Math.max(minY, height - drawH - pad);
+    const nx = 0.5 + 0.48 * Math.sin(timeSec * freq + 0.45);
+    const ny = 0.5 + 0.48 * Math.cos(timeSec * freq * 0.73 + 1.15);
     lx = minX + (maxX - minX) * Math.max(0, Math.min(1, nx));
     ly = minY + (maxY - minY) * Math.max(0, Math.min(1, ny));
   } else if (mode === 'top_left') {
@@ -897,8 +1029,8 @@ function drawCustomLogo(
   ctx.shadowColor = 'rgba(0, 0, 0, 0.55)';
   ctx.shadowBlur = 10 * scale;
 
-  if (logoImg) {
-    ctx.drawImage(logoImg, lx, ly, drawW, drawH);
+  if (logoSource) {
+    ctx.drawImage(logoSource, lx, ly, drawW, drawH);
   } else if (watermarkText) {
     const isRtl = hasArabicChars(watermarkText);
     ctx.fillStyle = 'rgba(11, 13, 17, 0.72)';
@@ -1975,22 +2107,6 @@ export function renderVideoFrame(
 
   ctx.restore(); // End board clip & zoom transform
 
-  // Optional Custom Logo (Floating over chessboard or pinned to corner)
-  if (!inViralHook && !inIntro && !activeTransition) {
-    drawCustomLogo(
-      ctx,
-      settings,
-      assets.logoImage,
-      renderBoardX,
-      renderBoardY,
-      boardSize,
-      width,
-      height,
-      timeSec,
-      scale
-    );
-  }
-
   // Determine commentary text for Dedicated Panel vs Optional Board Overlay
   const placement = settings.captionPlacement || 'panel';
   let commentaryTitle = 'SILENTMATE COMMENTARY';
@@ -2610,6 +2726,22 @@ export function renderVideoFrame(
       );
     }
     ctx.restore();
+  }
+
+  // Custom Transparent Logo (floating smoothly across the entire video frame or pinned)
+  if (!inViralHook && !activeTransition) {
+    drawCustomLogo(
+      ctx,
+      settings,
+      assets.logoImage,
+      renderBoardX,
+      renderBoardY,
+      boardSize,
+      width,
+      height,
+      timeSec,
+      scale
+    );
   }
 }
 
