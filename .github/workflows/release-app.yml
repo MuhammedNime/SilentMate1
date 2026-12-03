@@ -46,6 +46,8 @@ jobs:
         run: npm run lint
 
       - name: Build Production Web & PWA Bundle
+        env:
+          VITE_API_BASE_URL: ${{ secrets.VITE_API_BASE_URL || vars.VITE_API_BASE_URL }}
         run: npm run build
 
       - name: Setup Java 21
@@ -145,6 +147,175 @@ jobs:
           EOF
 
           mkdir -p android/app/src/main/java/com/silentmate/studio
+          cat << 'EOF' > android/app/src/main/java/com/silentmate/studio/SilentMateTtsPlugin.java
+          package com.silentmate.studio;
+
+          import android.os.Bundle;
+          import android.speech.tts.TextToSpeech;
+          import android.speech.tts.UtteranceProgressListener;
+          import android.util.Base64;
+          import com.getcapacitor.JSObject;
+          import com.getcapacitor.Plugin;
+          import com.getcapacitor.PluginCall;
+          import com.getcapacitor.PluginMethod;
+          import com.getcapacitor.annotation.CapacitorPlugin;
+          import java.io.ByteArrayOutputStream;
+          import java.io.File;
+          import java.io.FileInputStream;
+          import java.util.Locale;
+          import java.util.UUID;
+          import java.util.concurrent.ConcurrentHashMap;
+
+          @CapacitorPlugin(name = "SilentMateTts")
+          public class SilentMateTtsPlugin extends Plugin {
+              private TextToSpeech tts;
+              private volatile boolean ttsReady = false;
+              private volatile boolean ttsFailed = false;
+              private final ConcurrentHashMap<String, PendingTask> pendingTasks = new ConcurrentHashMap<>();
+
+              private static final class PendingTask {
+                  final PluginCall call;
+                  final File file;
+
+                  PendingTask(PluginCall call, File file) {
+                      this.call = call;
+                      this.file = file;
+                  }
+              }
+
+              @Override
+              public void load() {
+                  tts = new TextToSpeech(getContext(), status -> {
+                      if (status == TextToSpeech.SUCCESS) {
+                          tts.setOnUtteranceProgressListener(new UtteranceProgressListener() {
+                              @Override
+                              public void onStart(String utteranceId) {}
+
+                              @Override
+                              public void onDone(String utteranceId) {
+                                  PendingTask task = pendingTasks.remove(utteranceId);
+                                  if (task == null) return;
+                                  try {
+                                      byte[] bytes = readAllBytes(task.file);
+                                      task.file.delete();
+                                      if (bytes.length == 0) {
+                                          task.call.reject("Empty audio file generated");
+                                          return;
+                                      }
+                                      JSObject ret = new JSObject();
+                                      ret.put("audioBase64", Base64.encodeToString(bytes, Base64.NO_WRAP));
+                                      ret.put("mimeType", "audio/wav");
+                                      task.call.resolve(ret);
+                                  } catch (Exception e) {
+                                      task.file.delete();
+                                      task.call.reject("Failed to read synthesized audio: " + e.getMessage());
+                                  }
+                              }
+
+                              @Override
+                              public void onError(String utteranceId) {
+                                  PendingTask task = pendingTasks.remove(utteranceId);
+                                  if (task == null) return;
+                                  task.file.delete();
+                                  task.call.reject("Android TTS synthesis failed");
+                              }
+                          });
+                          ttsReady = true;
+                      } else {
+                          ttsFailed = true;
+                      }
+                  });
+              }
+
+              @Override
+              protected void handleOnDestroy() {
+                  pendingTasks.clear();
+                  if (tts != null) {
+                      tts.stop();
+                      tts.shutdown();
+                      tts = null;
+                  }
+              }
+
+              @PluginMethod
+              public void synthesize(final PluginCall call) {
+                  final String text = call.getString("text", "").trim();
+                  final String lang = call.getString("lang", "en");
+                  final String voiceName = call.getString("voiceName", "Fenrir");
+                  if (text.isEmpty()) {
+                      call.reject("Text is required");
+                      return;
+                  }
+                  if (ttsFailed || tts == null) {
+                      call.reject("Android Text-to-Speech engine is unavailable");
+                      return;
+                  }
+
+                  execute(() -> {
+                      long deadline = System.currentTimeMillis() + 3500;
+                      while (!ttsReady && !ttsFailed && System.currentTimeMillis() < deadline) {
+                          try {
+                              Thread.sleep(50);
+                          } catch (InterruptedException ignored) {
+                              break;
+                          }
+                      }
+                      if (!ttsReady) {
+                          call.reject("Android Text-to-Speech engine did not initialize");
+                          return;
+                      }
+
+                      Locale locale = "ar".equals(lang) ? new Locale("ar") : Locale.US;
+                      int langStatus = tts.setLanguage(locale);
+                      if (langStatus == TextToSpeech.LANG_MISSING_DATA || langStatus == TextToSpeech.LANG_NOT_SUPPORTED) {
+                          tts.setLanguage(Locale.getDefault());
+                      }
+
+                      if ("Charon".equals(voiceName)) {
+                          tts.setPitch(0.86f);
+                          tts.setSpeechRate(0.94f);
+                      } else if ("Kore".equals(voiceName)) {
+                          tts.setPitch(1.16f);
+                          tts.setSpeechRate(1.0f);
+                      } else if ("Puck".equals(voiceName)) {
+                          tts.setPitch(1.08f);
+                          tts.setSpeechRate(1.12f);
+                      } else if ("Zephyr".equals(voiceName)) {
+                          tts.setPitch(0.95f);
+                          tts.setSpeechRate(0.92f);
+                      } else {
+                          tts.setPitch(0.98f);
+                          tts.setSpeechRate(1.04f);
+                      }
+
+                      String utteranceId = "sm_" + UUID.randomUUID().toString();
+                      File outFile = new File(getContext().getCacheDir(), utteranceId + ".wav");
+                      pendingTasks.put(utteranceId, new PendingTask(call, outFile));
+
+                      Bundle params = new Bundle();
+                      int result = tts.synthesizeToFile(text, params, outFile, utteranceId);
+                      if (result != TextToSpeech.SUCCESS) {
+                          pendingTasks.remove(utteranceId);
+                          outFile.delete();
+                          call.reject("synthesizeToFile failed with code " + result);
+                      }
+                  });
+              }
+
+              private static byte[] readAllBytes(File file) throws Exception {
+                  try (FileInputStream fis = new FileInputStream(file);
+                       ByteArrayOutputStream bos = new ByteArrayOutputStream()) {
+                      byte[] buf = new byte[8192];
+                      int n;
+                      while ((n = fis.read(buf)) != -1) {
+                          bos.write(buf, 0, n);
+                      }
+                      return bos.toByteArray();
+                  }
+              }
+          }
+          EOF
+
           cat << 'EOF' > android/app/src/main/java/com/silentmate/studio/MainActivity.java
           package com.silentmate.studio;
 
@@ -164,6 +335,7 @@ jobs:
           public class MainActivity extends BridgeActivity {
               @Override
               protected void onCreate(Bundle savedInstanceState) {
+                  registerPlugin(SilentMateTtsPlugin.class);
                   super.onCreate(savedInstanceState);
                   int obsidian = Color.parseColor("#0B0D11");
                   EdgeToEdge.enable(
@@ -199,6 +371,9 @@ jobs:
 
           if [ -f android/app/src/main/AndroidManifest.xml ] && ! grep -q "windowSoftInputMode" android/app/src/main/AndroidManifest.xml; then
             sed -i 's/android:exported="true"/android:exported="true"\n            android:windowSoftInputMode="adjustResize"/' android/app/src/main/AndroidManifest.xml
+          fi
+          if [ -f android/app/src/main/AndroidManifest.xml ] && ! grep -q "RECORD_AUDIO" android/app/src/main/AndroidManifest.xml; then
+            sed -i 's|<uses-permission android:name="android.permission.INTERNET" />|<uses-permission android:name="android.permission.INTERNET" />\n    <uses-permission android:name="android.permission.RECORD_AUDIO" />|' android/app/src/main/AndroidManifest.xml
           fi
 
           for dir in mipmap-mdpi mipmap-hdpi mipmap-xhdpi mipmap-xxhdpi mipmap-xxxhdpi; do

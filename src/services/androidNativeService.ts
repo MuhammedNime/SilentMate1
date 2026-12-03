@@ -1,10 +1,11 @@
-import { Capacitor } from '@capacitor/core';
+import { Capacitor, registerPlugin } from '@capacitor/core';
 import { App as CapApp } from '@capacitor/app';
 import { Directory, Encoding, Filesystem } from '@capacitor/filesystem';
 import { Haptics, ImpactStyle, NotificationType } from '@capacitor/haptics';
 import { Share } from '@capacitor/share';
 import { SplashScreen } from '@capacitor/splash-screen';
 import { StatusBar, Style } from '@capacitor/status-bar';
+import type { GeminiVoiceId } from '../types/chess';
 
 export type HapticKind = 'tap' | 'move' | 'capture' | 'check' | 'success' | 'warning';
 
@@ -272,4 +273,65 @@ export async function saveTextFileNative(options: {
   a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 5000);
   return { method: 'web-download' };
+}
+
+interface SilentMateTtsPlugin {
+  synthesize(options: { text: string; lang: 'en' | 'ar'; voiceName?: GeminiVoiceId }): Promise<{
+    audioBase64: string;
+    mimeType: string;
+  }>;
+}
+
+const SilentMateTts = registerPlugin<SilentMateTtsPlugin>('SilentMateTts');
+
+function resolveApiBaseUrl(): string {
+  const configured = import.meta.env.VITE_API_BASE_URL;
+  return typeof configured === 'string' ? configured.trim().replace(/\/+$/, '') : '';
+}
+
+export async function synthesizeSpeechClip(
+  text: string,
+  lang: 'en' | 'ar',
+  options?: {
+    voiceName?: GeminiVoiceId;
+    style?: string;
+  }
+): Promise<{ audioBase64: string; source: 'gemini-tts' | 'android-tts' }> {
+  const voiceName: GeminiVoiceId = options?.voiceName || (lang === 'ar' ? 'Charon' : 'Fenrir');
+  const style = options?.style;
+  const apiBase = resolveApiBaseUrl();
+
+  if (!isNativeAndroid() || Boolean(apiBase)) {
+    const endpoint = apiBase ? `${apiBase}/api/tts` : '/api/tts';
+    try {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, lang, voiceName, style }),
+      });
+      const data = (await res.json()) as { audioBase64?: string; error?: string };
+      if (!res.ok || !data.audioBase64) {
+        throw new Error(data.error || 'Gemini voice synthesis failed');
+      }
+      return { audioBase64: data.audioBase64, source: 'gemini-tts' };
+    } catch (err) {
+      if (!isNativeAndroid()) {
+        throw err instanceof Error ? err : new Error('Gemini voice synthesis failed');
+      }
+    }
+  }
+
+  if (isNativeAndroid()) {
+    const nativeRes = await SilentMateTts.synthesize({ text, lang, voiceName });
+    if (nativeRes?.audioBase64) {
+      return { audioBase64: nativeRes.audioBase64, source: 'android-tts' };
+    }
+    throw new Error(
+      lang === 'ar'
+        ? 'محرك تحويل النص إلى كلام غير متاح على هذا الجهاز.'
+        : 'Android Text-to-Speech engine returned empty audio.'
+    );
+  }
+
+  throw new Error('Voice synthesis is unavailable.');
 }

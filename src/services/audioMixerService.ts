@@ -118,6 +118,45 @@ export function playLiveMoveSound(move: Partial<GameMove>, volume = 0.7) {
   scheduleMoveSfx(ctx, ctx.destination, now, move, volume);
 }
 
+export function playLiveAudioTest(
+  track: MusicTrackId,
+  musicVolume = 0.5,
+  sfxVolume = 0.7,
+  soundEffects = true
+) {
+  const ctx = getLiveAudioContext();
+  if (!ctx) return;
+  const now = ctx.currentTime + 0.02;
+
+  if (soundEffects && sfxVolume > 0.01) {
+    scheduleWoodTap(ctx, ctx.destination, now, sfxVolume, false);
+    scheduleWoodTap(ctx, ctx.destination, now + 0.32, sfxVolume, true);
+  }
+
+  if (track !== 'none' && musicVolume > 0.01) {
+    const freqs =
+      track === 'electronic_pulse'
+        ? [110, 220, 329.63]
+        : track === 'grandmaster_piano'
+        ? [261.63, 329.63, 392.0]
+        : [146.83, 220.0, 261.63];
+    freqs.forEach((f, idx) => {
+      const t = now + idx * 0.08;
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = track === 'electronic_pulse' ? 'sawtooth' : 'triangle';
+      osc.frequency.setValueAtTime(f, t);
+      gain.gain.setValueAtTime(0.001, t);
+      gain.gain.linearRampToValueAtTime(musicVolume * 0.16, t + 0.04);
+      gain.gain.exponentialRampToValueAtTime(0.001, t + 1.1);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(t);
+      osc.stop(t + 1.15);
+    });
+  }
+}
+
 function scheduleMoveSfx(
   ctx: BaseAudioContext,
   dest: AudioNode,

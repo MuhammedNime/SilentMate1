@@ -1,11 +1,97 @@
 import type {
   BackgroundId,
   BoardThemeId,
+  GeminiVoiceId,
+  Language,
   MusicTrackId,
   PieceThemeId,
   VideoSettings,
   VideoTemplateId,
 } from '../types/chess';
+
+export interface GeminiVoicePersona {
+  id: GeminiVoiceId;
+  nameEn: string;
+  nameAr: string;
+  roleEn: string;
+  roleAr: string;
+  styleEn: string;
+  styleAr: string;
+  sampleEn: string;
+  sampleAr: string;
+  badgeColor: string;
+}
+
+export const GEMINI_VOICES: GeminiVoicePersona[] = [
+  {
+    id: 'Fenrir',
+    nameEn: 'Fenrir',
+    nameAr: 'فينرير (Fenrir)',
+    roleEn: 'Arena Hype Commentator',
+    roleAr: 'معلّق حماس البطولات',
+    styleEn: 'Bold, energetic chess arena commentator with dramatic emphasis on tactics and checkmates',
+    styleAr: 'معلّق شطرنج عربي حماسي وقوي النبرة يبرز التكتيكات والكشات بدقة ووضوح',
+    sampleEn: 'What a fearless queen sacrifice! Black has no defense against the checkmate threat!',
+    sampleAr: 'يا لها من تضحية جريئة بالوزير! الأسود لا يملك أي دفاع أمام هذا الهجوم الخاطف!',
+    badgeColor: '#F59E0B',
+  },
+  {
+    id: 'Charon',
+    nameEn: 'Charon',
+    nameAr: 'شارون (Charon)',
+    roleEn: 'Grandmaster Analyst',
+    roleAr: 'الخبير الاستراتيجي',
+    styleEn: 'Deep, authoritative grandmaster analyst explaining positional ideas with calm precision',
+    styleAr: 'محلل شطرنج استراتيجي رزين وعميق يشرح الأفكار التكتيكية بهدوء ودقة احترافية',
+    sampleEn: 'Notice how this quiet pawn push locks the dark squares and wins total control.',
+    sampleAr: 'لاحظ كيف تغلق هذه النقلة الهادئة المربعات السوداء وتمنح الأبيض سيطرة كاملة على الرقعة.',
+    badgeColor: '#38BDF8',
+  },
+  {
+    id: 'Kore',
+    nameEn: 'Kore',
+    nameAr: 'كوري (Kore)',
+    roleEn: 'Broadcast Studio Host',
+    roleAr: 'مذيعة الاستوديو',
+    styleEn: 'Warm, crystal-clear studio broadcast host with balanced documentary pacing',
+    styleAr: 'مذيعة استوديو واضحة وهادئة بأسلوب تقديم احترافي وممتع لمتابعي الشطرنج',
+    sampleEn: 'Welcome to the showcase! Both players are fighting fiercely for the center.',
+    sampleAr: 'أهلاً بكم في هذه المواجهة المثيرة، صراع قوي منذ البداية على مربعات الوسط.',
+    badgeColor: '#EC4899',
+  },
+  {
+    id: 'Puck',
+    nameEn: 'Puck',
+    nameAr: 'باك (Puck)',
+    roleEn: 'Viral Shorts Narrator',
+    roleAr: 'راوي اللقطات السريعة',
+    styleEn: 'Fast-paced, charismatic YouTube Shorts chess storyteller full of energy and hooks',
+    styleAr: 'راوي شطرنج سريع الإيقاع ومليء بالحيوية مناسب لفيديوهات الشورتس والريلز',
+    sampleEn: 'Wait for it... one mistake here and the entire position explodes in three moves!',
+    sampleAr: 'انتظر لحظة! غلطة واحدة هنا تقلب المباراة رأساً على عقب في ثلاث نقلات فقط!',
+    badgeColor: '#A855F7',
+  },
+  {
+    id: 'Zephyr',
+    nameEn: 'Zephyr',
+    nameAr: 'زيفير (Zephyr)',
+    roleEn: 'Cinematic Storyteller',
+    roleAr: 'الراوي السينمائي',
+    styleEn: 'Smooth, atmospheric cinematic narrator building tension move after move',
+    styleAr: 'راوٍ سينمائي سلس يبني التشويق والتوتر خطوة بعد خطوة حتى لحظة الحسم',
+    sampleEn: 'Under the spotlight, the knight leaps forward to seal a timeless masterpiece.',
+    sampleAr: 'تحت الأضواء، يقفز الحصان إلى قلب المعركة ليحسم تحفة شطرنجية خالدة.',
+    badgeColor: '#10B981',
+  },
+];
+
+export function getGeminiVoicePersona(id?: GeminiVoiceId, lang: Language = 'en'): GeminiVoicePersona {
+  const found = GEMINI_VOICES.find((v) => v.id === id);
+  if (found) return found;
+  return lang === 'ar'
+    ? GEMINI_VOICES.find((v) => v.id === 'Charon') || GEMINI_VOICES[0]
+    : GEMINI_VOICES[0];
+}
 
 export interface BoardThemeSpec {
   id: BoardThemeId;
@@ -581,6 +667,7 @@ export function createSettingsFromTemplate(
     ghostReplayEnabled: true,
     showHeartbeatMeter: false,
     showAttackHeatmap: false,
+    voiceoverVoice: 'Fenrir',
     moveAnnotations: {},
     ...overrides,
   };

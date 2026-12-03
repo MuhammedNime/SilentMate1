@@ -153,6 +153,9 @@ export interface Translations {
     enableVoiceover: string;
     generateVoiceover: string;
     voiceoverReady: string;
+    voiceoverSelectSpeaker: string;
+    voiceoverPreviewBtn: string;
+    voiceoverClearClips: string;
     brandPresetsTitle: string;
     savePreset: string;
     presetNamePlaceholder: string;
@@ -417,10 +420,13 @@ export const TRANSLATIONS: Record<Language, Translations> = {
       playerAvatarsTitle: 'Player Portrait Photos',
       uploadWhitePhoto: 'White Photo',
       uploadBlackPhoto: 'Black Photo',
-      voiceoverTitle: 'AI Voiceover Commentary + Ducking',
+      voiceoverTitle: 'Gemini AI Voiceover Studio',
       enableVoiceover: 'Bake Voiceover into Video',
-      generateVoiceover: 'Generate Voiceovers',
+      generateVoiceover: 'Generate Gemini Voiceovers',
       voiceoverReady: 'clips ready',
+      voiceoverSelectSpeaker: 'Choose Gemini Speaker Persona',
+      voiceoverPreviewBtn: 'Sample',
+      voiceoverClearClips: 'Clear Clips',
       brandPresetsTitle: 'Channel Brand Presets',
       savePreset: 'Save Preset',
       presetNamePlaceholder: 'e.g. My Gold Channel Style',
@@ -683,10 +689,13 @@ export const TRANSLATIONS: Record<Language, Translations> = {
       playerAvatarsTitle: 'صور اللاعبين الشخصية',
       uploadWhitePhoto: 'صورة الأبيض',
       uploadBlackPhoto: 'صورة الأسود',
-      voiceoverTitle: 'التعليق الصوتي بالذكاء الاصطناعي + خفض الموسيقى',
+      voiceoverTitle: 'استوديو التعليق الصوتي من جميني AI',
       enableVoiceover: 'دمج التعليق الصوتي في الفيديو',
-      generateVoiceover: 'توليد التعليق الصوتي',
+      generateVoiceover: 'توليد التعليق بصوت جميني',
       voiceoverReady: 'مقاطع جاهزة',
+      voiceoverSelectSpeaker: 'اختر شخصية المعلّق الصوتي',
+      voiceoverPreviewBtn: 'معاينة',
+      voiceoverClearClips: 'مسح المقاطع',
       brandPresetsTitle: 'قوالب هوية قناتك المحفوظة',
       savePreset: 'حفظ الهوية',
       presetNamePlaceholder: 'مثال: هوية قناتي الذهبية',

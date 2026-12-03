@@ -218,6 +218,7 @@ export type VideoTemplateId =
 export type AspectRatio = '16:9' | '9:16' | '1:1';
 export type VideoResolution = '720p' | '1080p';
 export type EncoderPreference = 'auto' | 'webcodecs' | 'ffmpeg';
+export type GeminiVoiceId = 'Fenrir' | 'Charon' | 'Kore' | 'Puck' | 'Zephyr';
 
 export interface VideoSquareHighlight {
   square: string;
@@ -299,6 +300,7 @@ export interface VideoSettings {
   puzzleCountdownSec?: number;
   puzzlePrompt?: string;
   voiceoverEnabled?: boolean;
+  voiceoverVoice?: GeminiVoiceId;
   voiceoverClips?: Record<number, string>;
   exportQuality?: 'fast' | 'standard' | 'high';
   cleanFocusMode?: boolean;

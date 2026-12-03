@@ -29,6 +29,52 @@ interface RenderSession {
 
 const sessions = new Map<string, RenderSession>();
 
+const ALLOWED_GEMINI_VOICES = ['Fenrir', 'Charon', 'Kore', 'Puck', 'Zephyr'] as const;
+type AllowedGeminiVoice = (typeof ALLOWED_GEMINI_VOICES)[number];
+
+const ttsClientsCache = new Map<string, GoogleGenAI>();
+let ttsRoundRobinCursor = 0;
+
+function getConfiguredGeminiKeys(): string[] {
+  const rawEntries: string[] = [];
+  if (process.env.GEMINI_API_KEYS) rawEntries.push(process.env.GEMINI_API_KEYS);
+  if (process.env.GEMINI_API_KEY) rawEntries.push(process.env.GEMINI_API_KEY);
+  for (let i = 1; i <= 20; i++) {
+    const val = process.env[`GEMINI_API_KEY_${i}`];
+    if (val) rawEntries.push(val);
+  }
+
+  const keys: string[] = [];
+  const seen = new Set<string>();
+  for (const entry of rawEntries) {
+    const parts = entry.split(/[\s,;]+/).map((s) => s.trim()).filter(Boolean);
+    for (const key of parts) {
+      if (key === 'MY_GEMINI_API_KEY' || seen.has(key)) continue;
+      seen.add(key);
+      keys.push(key);
+    }
+  }
+  return keys;
+}
+
+function getTtsClientForKey(apiKey: string): GoogleGenAI {
+  let client = ttsClientsCache.get(apiKey);
+  if (!client) {
+    // speechMetadata and speechConfig require v1beta (SDK 3.0+ defaults to v1).
+    client = new GoogleGenAI({
+      apiKey,
+      apiVersion: 'v1beta',
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
+        },
+      },
+    });
+    ttsClientsCache.set(apiKey, client);
+  }
+  return client;
+}
+
 async function ensureRenderRoot() {
   await fsp.mkdir(RENDER_ROOT, { recursive: true });
 }
@@ -319,10 +365,19 @@ async function startServer() {
     }
   });
 
+  app.options('/api/tts', (_req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
+    res.setHeader('Access-Control-Allow-Methods', 'POST, OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    return res.sendStatus(204);
+  });
+
   // Server-side AI Chess Voiceover TTS (Gemini 3.8 Flash Lite TTS)
   app.post('/api/tts', async (req, res) => {
+    res.setHeader('Access-Control-Allow-Origin', '*');
     try {
-      if (!process.env.GEMINI_API_KEY) {
+      const apiKeys = getConfiguredGeminiKeys();
+      if (apiKeys.length === 0) {
         return res.status(503).json({
           error: 'GEMINI_API_KEY is not configured in the server environment.',
         });
@@ -333,61 +388,78 @@ async function startServer() {
       }
       const text = rawText.slice(0, 420);
       const lang = req.body?.lang === 'ar' ? 'ar' : 'en';
-      const voiceName =
-        typeof req.body?.voiceName === 'string' && req.body.voiceName
-          ? req.body.voiceName
-          : lang === 'ar'
-          ? 'Charon'
-          : 'Fenrir';
+      const requestedVoice = typeof req.body?.voiceName === 'string' ? req.body.voiceName.trim() : '';
+      const voiceName: AllowedGeminiVoice = (ALLOWED_GEMINI_VOICES as readonly string[]).includes(
+        requestedVoice
+      )
+        ? (requestedVoice as AllowedGeminiVoice)
+        : lang === 'ar'
+        ? 'Charon'
+        : 'Fenrir';
       const style =
-        typeof req.body?.style === 'string' && req.body.style
-          ? req.body.style
+        typeof req.body?.style === 'string' && req.body.style.trim()
+          ? req.body.style.trim().slice(0, 220)
           : lang === 'ar'
           ? 'Clear, dramatic Arabic chess commentator with crisp pacing'
           : 'Clear, engaging grandmaster chess commentator with crisp pacing';
 
-      const ttsAi = new GoogleGenAI({
-        apiKey: process.env.GEMINI_API_KEY,
-        apiVersion: 'v1beta',
-        httpOptions: {
-          headers: {
-            'User-Agent': 'aistudio-build',
-          },
-        },
-      });
+      const startOffset = ttsRoundRobinCursor % apiKeys.length;
+      ttsRoundRobinCursor = (ttsRoundRobinCursor + 1) % 1_000_000;
 
-      const response = await ttsAi.models.generateContent({
-        model: 'gemini-3.8-flash-lite-tts',
-        contents: [
-          {
-            role: 'user',
-            parts: [
+      let lastErr: unknown = null;
+      for (let attempt = 0; attempt < apiKeys.length; attempt++) {
+        const key = apiKeys[(startOffset + attempt) % apiKeys.length];
+        const ttsAi = getTtsClientForKey(key);
+        try {
+          const response = await ttsAi.models.generateContent({
+            model: 'gemini-3.8-flash-lite-tts',
+            contents: [
               {
-                text,
-                speechMetadata: { style },
-              } as { text: string; speechMetadata: { style: string } },
+                role: 'user',
+                parts: [
+                  {
+                    text,
+                    speechMetadata: { style },
+                  } as { text: string; speechMetadata: { style: string } },
+                ],
+              },
             ],
-          },
-        ],
-        config: {
-          responseModalities: ['AUDIO'],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName },
+            config: {
+              responseModalities: ['AUDIO'],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName },
+                },
+              },
             },
-          },
-        },
-      });
+          });
 
-      const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-      if (!base64Audio) {
-        return res.status(502).json({ error: 'TTS model returned no audio data.' });
+          const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+          if (!base64Audio) {
+            lastErr = new Error('TTS model returned no audio data.');
+            continue;
+          }
+
+          return res.json({
+            audioBase64: base64Audio,
+            mimeType: 'audio/wav',
+            voiceName,
+          });
+        } catch (err) {
+          lastErr = err;
+          // Try next configured key on quota, rate limit, or auth errors
+          const errMsg = err instanceof Error ? err.message : String(err);
+          const shouldRetryNext =
+            /429|401|403|quota|exhausted|rate|limit|key|permission/i.test(errMsg) ||
+            attempt < apiKeys.length - 1;
+          if (!shouldRetryNext) {
+            break;
+          }
+        }
       }
 
-      return res.json({
-        audioBase64: base64Audio,
-        mimeType: 'audio/wav',
-      });
+      const msg = lastErr instanceof Error ? lastErr.message : 'TTS generation failed.';
+      return res.status(502).json({ error: msg });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'TTS generation failed.';
       return res.status(502).json({ error: msg });

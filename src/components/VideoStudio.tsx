@@ -33,16 +33,26 @@ import { CURATED_GAMES } from '../data/masterGames';
 import {
   BACKGROUNDS,
   BOARD_THEMES,
+  GEMINI_VOICES,
   MUSIC_TRACKS,
   PIECE_THEMES,
   VIDEO_TEMPLATES,
   createSettingsFromTemplate,
+  getGeminiVoicePersona,
   getOutputDimensions,
 } from '../data/themesAndTemplates';
 import { VIRAL_TRAPS, buildPlaylistFromTraps } from '../data/viralTraps';
 import type { Translations } from '../i18n/translations';
-import { saveAndShareBlob, triggerHaptic } from '../services/androidNativeService';
-import { playLiveMoveSound, playVoiceoverClipBase64 } from '../services/audioMixerService';
+import {
+  saveAndShareBlob,
+  synthesizeSpeechClip,
+  triggerHaptic,
+} from '../services/androidNativeService';
+import {
+  playLiveAudioTest,
+  playLiveMoveSound,
+  playVoiceoverClipBase64,
+} from '../services/audioMixerService';
 import {
   autoDirectPlaylistItems,
   generateAutoDirectorPlan,
@@ -67,6 +77,7 @@ import type {
   AppSettings,
   ArrowColor,
   BrandPreset,
+  GeminiVoiceId,
   Language,
   MoveClassification,
   ParsedGame,
@@ -147,8 +158,13 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
   // Auto-Director, Voiceover, Presets & Thumbnail state
   const [autoDirecting, setAutoDirecting] = useState(false);
   const [generatingVoice, setGeneratingVoice] = useState(false);
+  const [previewingVoiceId, setPreviewingVoiceId] = useState<GeminiVoiceId | null>(null);
   const [voiceProgress, setVoiceProgress] = useState('');
   const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [voiceEngineUsed, setVoiceEngineUsed] = useState<'gemini-tts' | 'android-tts' | null>(null);
+  const [recordingPly, setRecordingPly] = useState<number | null>(null);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
   const [brandPresets, setBrandPresets] = useState<BrandPreset[]>([]);
   const [presetNameInput, setPresetNameInput] = useState('');
   const [generatedThumbUrl, setGeneratedThumbUrl] = useState<string | null>(null);
@@ -498,7 +514,7 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
       }
     }
     if (targets.length === 0) {
-      // Fall back to generating Auto-Director first or checkmate/last highlight
+      // Fall back to generating Auto-Director first or key tactical/final moves
       const plan = generateAutoDirectorPlan(game, lang, settings);
       for (const [plyStr, ann] of Object.entries(plan.annotations)) {
         if (ann.caption) targets.push({ ply: Number(plyStr), text: ann.caption });
@@ -508,33 +524,153 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
       }
     }
 
+    if (targets.length === 0) {
+      const interesting = game.moves.filter(
+        (m, idx) =>
+          idx === 0 ||
+          Boolean(m.captured) ||
+          Boolean(m.isCheck) ||
+          Boolean(m.isCheckmate) ||
+          idx === game.moves.length - 1
+      );
+      const fallbackMoves = (interesting.length > 0 ? interesting : game.moves).slice(0, 6);
+      for (const m of fallbackMoves) {
+        const who = m.color === 'w' ? (lang === 'ar' ? 'الأبيض' : 'White') : lang === 'ar' ? 'الأسود' : 'Black';
+        const line = m.isCheckmate
+          ? lang === 'ar'
+            ? `كش مات! ${who} يحسم المباراة بنقلة ${m.san}`
+            : `Checkmate! ${who} wins with ${m.san}`
+          : m.isCheck
+          ? lang === 'ar'
+            ? `كش ملك من ${who} بالنقلة ${m.san}`
+            : `${who} plays ${m.san} with check`
+          : m.captured
+          ? lang === 'ar'
+            ? `${who} يأسر بالنقلة ${m.san}`
+            : `${who} captures with ${m.san}`
+          : lang === 'ar'
+          ? `${who} يلعب ${m.san}`
+          : `${who} plays ${m.san}`;
+        targets.push({ ply: m.ply, text: line });
+      }
+    }
+
+    const selectedPersona = getGeminiVoicePersona(settings.voiceoverVoice, lang);
+    const voiceStyle = lang === 'ar' ? selectedPersona.styleAr : selectedPersona.styleEn;
     const capped = targets.slice(0, 6);
     const clips: Record<number, string> = { ...(settings.voiceoverClips || {}) };
     try {
+      let firstGeneratedB64: string | null = null;
+      let latestSource: 'gemini-tts' | 'android-tts' | null = null;
       for (let i = 0; i < capped.length; i++) {
         const item = capped[i];
         setVoiceProgress(`${i + 1} / ${capped.length}`);
-        const res = await fetch('/api/tts', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ text: item.text, lang }),
+        const { audioBase64, source } = await synthesizeSpeechClip(item.text, lang, {
+          voiceName: selectedPersona.id,
+          style: voiceStyle,
         });
-        const data = (await res.json()) as { audioBase64?: string; error?: string };
-        if (!res.ok || !data.audioBase64) {
-          throw new Error(data.error || 'Voice synthesis failed');
-        }
-        clips[item.ply] = data.audioBase64;
+        clips[item.ply] = audioBase64;
+        latestSource = source;
+        if (!firstGeneratedB64) firstGeneratedB64 = audioBase64;
       }
+      setVoiceEngineUsed(latestSource);
       onSettingsChange({
         ...settings,
+        voiceoverVoice: selectedPersona.id,
         voiceoverEnabled: true,
         voiceoverClips: clips,
       });
+      triggerHaptic('success').catch(() => {});
+      if (firstGeneratedB64) {
+        playVoiceoverClipBase64(firstGeneratedB64);
+      }
     } catch (err) {
       setVoiceError(err instanceof Error ? err.message : 'TTS failed');
     } finally {
       setGeneratingVoice(false);
       setVoiceProgress('');
+    }
+  };
+
+  const handlePreviewGeminiVoice = async (voiceId: GeminiVoiceId) => {
+    if (previewingVoiceId || generatingVoice) return;
+    setVoiceError(null);
+    setPreviewingVoiceId(voiceId);
+    onSettingsChange({ ...settings, voiceoverVoice: voiceId });
+    try {
+      const persona = getGeminiVoicePersona(voiceId, lang);
+      const sampleText = lang === 'ar' ? persona.sampleAr : persona.sampleEn;
+      const sampleStyle = lang === 'ar' ? persona.styleAr : persona.styleEn;
+      const { audioBase64, source } = await synthesizeSpeechClip(sampleText, lang, {
+        voiceName: persona.id,
+        style: sampleStyle,
+      });
+      setVoiceEngineUsed(source);
+      playVoiceoverClipBase64(audioBase64);
+      triggerHaptic('tap').catch(() => {});
+    } catch (err) {
+      setVoiceError(err instanceof Error ? err.message : 'Preview failed');
+    } finally {
+      setPreviewingVoiceId(null);
+    }
+  };
+
+  const toggleRecordVoiceForPly = async (ply: number) => {
+    setVoiceError(null);
+    if (recordingPly === ply && mediaRecorderRef.current) {
+      mediaRecorderRef.current.stop();
+      return;
+    }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.stop();
+    }
+    try {
+      if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
+        throw new Error(
+          lang === 'ar'
+            ? 'تسجيل الميكروفون غير مدعوم في هذا المتصفح.'
+            : 'Microphone recording is not supported on this device.'
+        );
+      }
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+      const chunks: BlobPart[] = [];
+      const recorder = new MediaRecorder(stream);
+      mediaRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data.size > 0) chunks.push(ev.data);
+      };
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((track) => track.stop());
+        mediaStreamRef.current = null;
+        mediaRecorderRef.current = null;
+        setRecordingPly(null);
+
+        if (chunks.length === 0) return;
+        const blob = new Blob(chunks, { type: recorder.mimeType || 'audio/webm' });
+        const buf = await blob.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let binary = '';
+        for (let i = 0; i < bytes.length; i += 0x8000) {
+          binary += String.fromCharCode(...bytes.subarray(i, Math.min(i + 0x8000, bytes.length)));
+        }
+        const b64 = btoa(binary);
+        const nextClips = { ...(settings.voiceoverClips || {}), [ply]: b64 };
+        onSettingsChange({
+          ...settings,
+          voiceoverEnabled: true,
+          voiceoverClips: nextClips,
+        });
+        triggerHaptic('success').catch(() => {});
+        playVoiceoverClipBase64(b64);
+      };
+
+      setRecordingPly(ply);
+      recorder.start();
+    } catch (err) {
+      setRecordingPly(null);
+      setVoiceError(err instanceof Error ? err.message : 'Microphone permission denied');
     }
   };
 
@@ -2326,43 +2462,6 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
                       ))}
                     </div>
 
-                    {/* AI Voiceover Narration + Audio Ducking */}
-                    <div className="pt-2 border-t border-white/8 space-y-2">
-                      <div className="flex items-center justify-between">
-                        <span className="inline-flex items-center gap-1.5 text-xs font-bold text-white">
-                          <Mic className="w-3.5 h-3.5 text-[#D4A853]" />
-                          <span>{t.studio.voiceoverTitle}</span>
-                        </span>
-                        <span className="text-[10px] font-mono text-gray-400">
-                          {Object.keys(settings.voiceoverClips || {}).length} {t.studio.voiceoverReady}
-                        </span>
-                      </div>
-                      <div className="flex items-center gap-2">
-                        <button
-                          type="button"
-                          disabled={generatingVoice}
-                          onClick={handleGenerateVoiceovers}
-                          className="flex-1 py-2 px-3 rounded-lg bg-indigo-500/20 hover:bg-indigo-500/30 border border-indigo-400/35 text-indigo-200 text-xs font-semibold cursor-pointer disabled:opacity-50"
-                        >
-                          {generatingVoice
-                            ? `${t.studio.generateVoiceover} (${voiceProgress})`
-                            : t.studio.generateVoiceover}
-                        </button>
-                        <label className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg bg-[#12151C] border border-white/10 text-[11px] text-gray-200 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={Boolean(settings.voiceoverEnabled)}
-                            onChange={(e) =>
-                              onSettingsChange({ ...settings, voiceoverEnabled: e.target.checked })
-                            }
-                            className="accent-[#D4A853]"
-                          />
-                          <span>{lang === 'ar' ? 'تفعيل' : 'On'}</span>
-                        </label>
-                      </div>
-                      {voiceError && <p className="text-[11px] text-red-400">{voiceError}</p>}
-                    </div>
-
                     {!game.moves.some((m) => Boolean(m.classification)) && game.moves.length > 0 && (
                       <button
                         type="button"
@@ -2473,22 +2572,44 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
                         </div>
                       </div>
 
-                      {/* Custom Caption */}
+                      {/* Custom Caption & Voice Clip */}
                       <div className="space-y-2 pt-1 border-t border-white/8">
-                        <div className="flex items-center justify-between">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
                           <label className="block text-[11px] font-semibold text-gray-400">
                             {t.studio.customCaption}
                           </label>
-                          {settings.voiceoverClips?.[selectedMove.ply] && (
+                          <div className="flex items-center gap-2">
                             <button
                               type="button"
-                              onClick={() => playVoiceoverClipBase64(settings.voiceoverClips![selectedMove.ply])}
-                              className="inline-flex items-center gap-1 text-[10px] text-indigo-300 hover:underline cursor-pointer"
+                              onClick={() => toggleRecordVoiceForPly(selectedMove.ply)}
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-semibold cursor-pointer ${
+                                recordingPly === selectedMove.ply
+                                  ? 'bg-red-500/25 text-red-300 border border-red-400/40 animate-pulse'
+                                  : 'bg-white/8 hover:bg-white/15 text-gray-200'
+                              }`}
                             >
-                              <Volume2 className="w-3 h-3" />
-                              <span>{lang === 'ar' ? 'سماع التعليق' : 'Hear Clip'}</span>
+                              <Mic className="w-3 h-3" />
+                              <span>
+                                {recordingPly === selectedMove.ply
+                                  ? lang === 'ar'
+                                    ? 'إيقاف التسجيل'
+                                    : 'Stop Rec'
+                                  : lang === 'ar'
+                                  ? 'سجل صوتك'
+                                  : 'Record Voice'}
+                              </span>
                             </button>
-                          )}
+                            {settings.voiceoverClips?.[selectedMove.ply] && (
+                              <button
+                                type="button"
+                                onClick={() => playVoiceoverClipBase64(settings.voiceoverClips![selectedMove.ply])}
+                                className="inline-flex items-center gap-1 text-[10px] text-indigo-300 hover:underline cursor-pointer"
+                              >
+                                <Volume2 className="w-3 h-3" />
+                                <span>{lang === 'ar' ? 'سماع التعليق' : 'Hear Clip'}</span>
+                              </button>
+                            )}
+                          </div>
                         </div>
                         <input
                           type="text"
@@ -2886,15 +3007,149 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
                   </div>
                 </div>
 
-                <label className="flex items-center justify-between p-2.5 rounded-lg bg-[#0B0D11] border border-white/8 text-xs text-gray-200 cursor-pointer">
-                  <span>{t.studio.soundEffects}</span>
-                  <input
-                    type="checkbox"
-                    checked={settings.soundEffects}
-                    onChange={(e) => onSettingsChange({ ...settings, soundEffects: e.target.checked })}
-                    className="accent-[#D4A853]"
-                  />
-                </label>
+                <div className="flex items-center gap-2">
+                  <label className="flex-1 flex items-center justify-between p-2.5 rounded-lg bg-[#0B0D11] border border-white/8 text-xs text-gray-200 cursor-pointer">
+                    <span>{t.studio.soundEffects}</span>
+                    <input
+                      type="checkbox"
+                      checked={settings.soundEffects}
+                      onChange={(e) => onSettingsChange({ ...settings, soundEffects: e.target.checked })}
+                      className="accent-[#D4A853]"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      playLiveAudioTest(
+                        settings.musicTrack,
+                        settings.musicVolume,
+                        settings.sfxVolume,
+                        settings.soundEffects
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-lg bg-[#D4A853]/15 hover:bg-[#D4A853]/25 border border-[#D4A853]/35 text-[#D4A853] text-xs font-semibold cursor-pointer shrink-0"
+                  >
+                    <Volume2 className="w-3.5 h-3.5" />
+                    <span>{lang === 'ar' ? 'تجربة الصوت' : 'Test Sound'}</span>
+                  </button>
+                </div>
+
+                {/* Unified Gemini AI Voiceover Studio */}
+                <div className="rounded-xl bg-[#0B0D11] border border-[#D4A853]/25 p-3.5 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 min-w-0">
+                      <Sparkles className="w-4 h-4 text-[#D4A853] shrink-0" />
+                      <span className="text-xs font-bold text-white truncate">{t.studio.voiceoverTitle}</span>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="text-[10px] font-mono text-gray-400">
+                        {Object.keys(settings.voiceoverClips || {}).length} {t.studio.voiceoverReady}
+                      </span>
+                      <label className="inline-flex items-center gap-1.5 px-2 py-1 rounded-lg bg-[#12151C] border border-white/10 text-[11px] text-gray-200 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(settings.voiceoverEnabled)}
+                          onChange={(e) =>
+                            onSettingsChange({ ...settings, voiceoverEnabled: e.target.checked })
+                          }
+                          className="accent-[#D4A853]"
+                        />
+                        <span>{lang === 'ar' ? 'تفعيل' : 'On'}</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  {/* 5 Gemini Speaker Personas */}
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] text-gray-400">
+                      <span>{t.studio.voiceoverSelectSpeaker}</span>
+                      {voiceEngineUsed && (
+                        <span className="text-[10px] text-[#D4A853]">
+                          {voiceEngineUsed === 'gemini-tts'
+                            ? 'Gemini AI'
+                            : lang === 'ar'
+                            ? 'صوت الهاتف (بدون خادم)'
+                            : 'Device TTS (Offline)'}
+                        </span>
+                      )}
+                    </div>
+                    <div className="grid grid-cols-1 gap-1.5">
+                      {GEMINI_VOICES.map((persona) => {
+                        const activeVoiceId = settings.voiceoverVoice || (lang === 'ar' ? 'Charon' : 'Fenrir');
+                        const isSelected = activeVoiceId === persona.id;
+                        const isSampling = previewingVoiceId === persona.id;
+                        return (
+                          <div
+                            key={persona.id}
+                            className={`flex items-center justify-between gap-2 p-2 rounded-lg border transition-colors ${
+                              isSelected
+                                ? 'bg-[#D4A853]/12 border-[#D4A853]/50'
+                                : 'bg-[#12151C] border-white/8 hover:border-white/18'
+                            }`}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => onSettingsChange({ ...settings, voiceoverVoice: persona.id })}
+                              className="flex-1 flex items-center gap-2.5 text-start cursor-pointer min-w-0"
+                            >
+                              <span
+                                className="w-2.5 h-2.5 rounded-full shrink-0"
+                                style={{ backgroundColor: persona.badgeColor }}
+                              />
+                              <div className="min-w-0">
+                                <div className="text-xs font-semibold text-white truncate">
+                                  {lang === 'ar' ? persona.nameAr : persona.nameEn}
+                                </div>
+                                <div className="text-[10px] text-gray-400 truncate">
+                                  {lang === 'ar' ? persona.roleAr : persona.roleEn}
+                                </div>
+                              </div>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={Boolean(previewingVoiceId) || generatingVoice}
+                              onClick={() => handlePreviewGeminiVoice(persona.id)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md bg-white/8 hover:bg-white/15 border border-white/10 text-[11px] font-medium text-gray-100 cursor-pointer disabled:opacity-50 shrink-0"
+                            >
+                              <Volume2 className={`w-3 h-3 text-[#D4A853] ${isSampling ? 'animate-pulse' : ''}`} />
+                              <span>{isSampling ? '...' : t.studio.voiceoverPreviewBtn}</span>
+                            </button>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      disabled={generatingVoice || Boolean(previewingVoiceId)}
+                      onClick={handleGenerateVoiceovers}
+                      className="flex-1 py-2.5 px-3 rounded-lg bg-[#D4A853]/20 hover:bg-[#D4A853]/30 border border-[#D4A853]/45 text-[#F6D38B] text-xs font-bold cursor-pointer disabled:opacity-50"
+                    >
+                      {generatingVoice
+                        ? `${t.studio.generateVoiceover} (${voiceProgress})`
+                        : t.studio.generateVoiceover}
+                    </button>
+                    {Object.keys(settings.voiceoverClips || {}).length > 0 && (
+                      <button
+                        type="button"
+                        disabled={generatingVoice}
+                        onClick={() =>
+                          onSettingsChange({
+                            ...settings,
+                            voiceoverClips: {},
+                            voiceoverEnabled: false,
+                          })
+                        }
+                        className="px-3 py-2.5 rounded-lg bg-[#12151C] hover:bg-red-500/15 border border-white/10 hover:border-red-400/30 text-[11px] text-gray-300 hover:text-red-300 cursor-pointer disabled:opacity-50"
+                      >
+                        {t.studio.voiceoverClearClips}
+                      </button>
+                    )}
+                  </div>
+                  {voiceError && <p className="text-[11px] text-red-400">{voiceError}</p>}
+                </div>
 
                 <div className="grid grid-cols-2 gap-3">
                   <div>
