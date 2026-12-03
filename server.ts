@@ -1,0 +1,677 @@
+import express from 'express';
+import { createServer as createViteServer } from 'vite';
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+import os from 'node:os';
+import crypto from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { GoogleGenAI } from '@google/genai';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const PORT = 3000;
+const RENDER_ROOT = path.join(os.tmpdir(), 'silentmate-renders');
+
+interface RenderSession {
+  id: string;
+  dir: string;
+  fps: number;
+  width: number;
+  height: number;
+  quality: 'fast' | 'standard' | 'high';
+  hasAudio: boolean;
+  frameCount: number;
+  createdAt: number;
+}
+
+const sessions = new Map<string, RenderSession>();
+
+async function ensureRenderRoot() {
+  await fsp.mkdir(RENDER_ROOT, { recursive: true });
+}
+
+function cleanupOldSessions() {
+  const cutoff = Date.now() - 30 * 60 * 1000;
+  for (const [id, session] of sessions.entries()) {
+    if (session.createdAt < cutoff) {
+      sessions.delete(id);
+      fsp.rm(session.dir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+}
+
+function extractLichessGameId(urlObj: URL): string | null {
+  const parts = urlObj.pathname.split('/').filter(Boolean);
+  if (parts.length === 0) return null;
+  if (parts[0] === 'game' && parts[1] === 'export' && parts[2]) {
+    return parts[2].replace(/\.pgn$/i, '').slice(0, 8);
+  }
+  const candidate = parts[0].replace(/[^a-zA-Z0-9]/g, '');
+  if (candidate.length >= 8) {
+    return candidate.slice(0, 8);
+  }
+  return null;
+}
+
+function extractChessComGameInfo(urlObj: URL): { type: 'live' | 'daily'; id: string } | null {
+  const parts = urlObj.pathname.split('/').filter(Boolean);
+  // /game/live/123456 or /game/daily/123456 or /live/game/123456
+  for (let i = 0; i < parts.length - 1; i++) {
+    if ((parts[i] === 'live' || parts[i] === 'daily') && /^\d+$/.test(parts[i + 1])) {
+      return { type: parts[i] as 'live' | 'daily', id: parts[i + 1] };
+    }
+    if (parts[i] === 'game' && /^\d+$/.test(parts[i + 1])) {
+      return { type: 'live', id: parts[i + 1] };
+    }
+  }
+  return null;
+}
+
+async function startServer() {
+  await ensureRenderRoot();
+  const app = express();
+
+  app.use(express.json({ limit: '10mb' }));
+
+  app.get('/api/health', (_req, res) => {
+    const hasFfmpeg = fs.existsSync('/usr/bin/ffmpeg');
+    res.json({ ok: true, ffmpeg: hasFfmpeg });
+  });
+
+  // Real URL importer for Lichess & Chess.com
+  app.post('/api/import-url', async (req, res) => {
+    try {
+      const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+      if (!rawUrl) {
+        return res.status(400).json({ error: 'Please provide a valid chess game URL.' });
+      }
+
+      let parsed: URL;
+      try {
+        parsed = new URL(rawUrl);
+      } catch {
+        return res.status(400).json({ error: 'Invalid URL format.' });
+      }
+
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+        return res.status(400).json({ error: 'Only HTTP/HTTPS URLs are supported.' });
+      }
+
+      const host = parsed.hostname.toLowerCase();
+
+      if (host === 'lichess.org' || host.endsWith('.lichess.org')) {
+        const gameId = extractLichessGameId(parsed);
+        if (!gameId) {
+          return res.status(400).json({ error: 'Could not find a Lichess game ID in that URL.' });
+        }
+        const exportUrl = `https://lichess.org/game/export/${gameId}?clocks=true&evals=false`;
+        const upstream = await fetch(exportUrl, {
+          headers: {
+            Accept: 'application/x-chess-pgn, text/plain',
+            'User-Agent': 'SilentMate-Chess-Studio/1.0',
+          },
+          signal: AbortSignal.timeout(10000),
+        });
+        if (!upstream.ok) {
+          return res.status(upstream.status).json({
+            error: `Lichess returned status ${upstream.status}. Ensure the game is public.`,
+          });
+        }
+        const pgn = await upstream.text();
+        if (!pgn || pgn.trim().length < 5) {
+          return res.status(404).json({ error: 'Empty PGN returned from Lichess.' });
+        }
+        return res.json({ source: 'lichess', gameId, pgn });
+      }
+
+      if (host === 'chess.com' || host === 'www.chess.com' || host.endsWith('.chess.com')) {
+        // Support public Chess.com player archive URLs or game callback
+        const gameInfo = extractChessComGameInfo(parsed);
+        if (gameInfo) {
+          const callbackUrl = `https://www.chess.com/callback/${gameInfo.type}/game/${gameInfo.id}`;
+          const upstream = await fetch(callbackUrl, {
+            headers: {
+              Accept: 'application/json',
+              'User-Agent': 'SilentMate-Chess-Studio/1.0',
+            },
+            signal: AbortSignal.timeout(10000),
+          });
+          if (upstream.ok) {
+            const data = (await upstream.json()) as {
+              game?: {
+                pgnHeaders?: Record<string, string>;
+                moveList?: string;
+                pgn?: string;
+              };
+            };
+            if (data?.game?.pgn) {
+              return res.json({ source: 'chess.com', gameId: gameInfo.id, pgn: data.game.pgn });
+            }
+          }
+          return res.status(422).json({
+            error:
+              'Chess.com restricts direct PGN export on some game URLs without login. Please download the PGN from Chess.com Share → Download PGN and paste or upload it here.',
+          });
+        }
+        return res.status(400).json({
+          error: 'Could not detect a Chess.com game ID. Try a URL like https://www.chess.com/game/live/123456789.',
+        });
+      }
+
+      return res.status(400).json({
+        error: 'Supported URL hosts: lichess.org and chess.com. For other sites, paste or upload the PGN directly.',
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to fetch remote game.';
+      return res.status(502).json({ error: msg });
+    }
+  });
+
+  // Real Chess.com & Lichess Player Profile Game Importer
+  app.post('/api/import-profile', async (req, res) => {
+    try {
+      const platform = req.body?.platform === 'chesscom' ? 'chesscom' : 'lichess';
+      const username = typeof req.body?.username === 'string' ? req.body.username.trim() : '';
+      if (!/^[a-zA-Z0-9_-]{2,40}$/.test(username)) {
+        return res.status(400).json({ error: 'Please enter a valid username (letters, numbers, _ or -).' });
+      }
+      const maxGames = Math.min(15, Math.max(1, Number(req.body?.max) || 12));
+
+      if (platform === 'lichess') {
+        const url = `https://lichess.org/api/games/user/${encodeURIComponent(username)}?max=${maxGames}&pgnInJson=true&clocks=true&opening=true`;
+        const upstream = await fetch(url, {
+          headers: {
+            Accept: 'application/x-ndjson',
+            'User-Agent': 'SilentMate-Chess-Studio/1.0',
+          },
+          signal: AbortSignal.timeout(12000),
+        });
+        if (!upstream.ok) {
+          return res.status(upstream.status).json({
+            error:
+              upstream.status === 404
+                ? `Lichess player "${username}" not found.`
+                : `Lichess returned status ${upstream.status}.`,
+          });
+        }
+        const raw = await upstream.text();
+        const lines = raw.split('\n').map((l) => l.trim()).filter(Boolean);
+        const games = lines
+          .map((line) => {
+            try {
+              const g = JSON.parse(line) as {
+                id?: string;
+                speed?: string;
+                createdAt?: number;
+                pgn?: string;
+                opening?: { name?: string; eco?: string };
+                winner?: 'white' | 'black';
+                players?: {
+                  white?: { user?: { name?: string }; rating?: number };
+                  black?: { user?: { name?: string }; rating?: number };
+                };
+              };
+              if (!g.pgn) return null;
+              const result = g.winner === 'white' ? '1-0' : g.winner === 'black' ? '0-1' : '1/2-1/2';
+              return {
+                id: g.id || `lichess_${Math.random().toString(36).slice(2, 8)}`,
+                white: g.players?.white?.user?.name || 'White',
+                whiteRating: g.players?.white?.rating ? String(g.players.white.rating) : '—',
+                black: g.players?.black?.user?.name || 'Black',
+                blackRating: g.players?.black?.rating ? String(g.players.black.rating) : '—',
+                result,
+                date: g.createdAt ? new Date(g.createdAt).toISOString().slice(0, 10) : '',
+                opening: g.opening?.name || 'Lichess Game',
+                speed: g.speed || 'rapid',
+                url: g.id ? `https://lichess.org/${g.id}` : '',
+                pgn: g.pgn,
+              };
+            } catch {
+              return null;
+            }
+          })
+          .filter(Boolean);
+        return res.json({ platform: 'lichess', username, games });
+      }
+
+      // Chess.com Public API
+      const archivesRes = await fetch(
+        `https://api.chess.com/pub/player/${encodeURIComponent(username.toLowerCase())}/games/archives`,
+        {
+          headers: { Accept: 'application/json', 'User-Agent': 'SilentMate-Chess-Studio/1.0' },
+          signal: AbortSignal.timeout(10000),
+        }
+      );
+      if (!archivesRes.ok) {
+        return res.status(archivesRes.status).json({
+          error:
+            archivesRes.status === 404
+              ? `Chess.com player "${username}" not found.`
+              : `Chess.com returned status ${archivesRes.status}.`,
+        });
+      }
+      const archivesJson = (await archivesRes.json()) as { archives?: string[] };
+      const archiveUrls = (archivesJson.archives || []).slice(-2).reverse();
+      const collected: Array<{
+        id: string;
+        white: string;
+        whiteRating: string;
+        black: string;
+        blackRating: string;
+        result: string;
+        date: string;
+        opening: string;
+        speed: string;
+        url: string;
+        pgn: string;
+      }> = [];
+
+      for (const archiveUrl of archiveUrls) {
+        if (collected.length >= maxGames) break;
+        const monthRes = await fetch(archiveUrl, {
+          headers: { Accept: 'application/json', 'User-Agent': 'SilentMate-Chess-Studio/1.0' },
+          signal: AbortSignal.timeout(10000),
+        });
+        if (!monthRes.ok) continue;
+        const monthJson = (await monthRes.json()) as {
+          games?: Array<{
+            url?: string;
+            pgn?: string;
+            time_class?: string;
+            end_time?: number;
+            white?: { username?: string; rating?: number; result?: string };
+            black?: { username?: string; rating?: number; result?: string };
+          }>;
+        };
+        const reversed = [...(monthJson.games || [])].reverse();
+        for (const g of reversed) {
+          if (!g.pgn) continue;
+          const result =
+            g.white?.result === 'win'
+              ? '1-0'
+              : g.black?.result === 'win'
+              ? '0-1'
+              : '1/2-1/2';
+          const ecoMatch = g.pgn.match(/\[ECOUrl\s+"[^"]*\/([^"/]+)"\]/) || g.pgn.match(/\[Opening\s+"([^"]+)"\]/);
+          collected.push({
+            id: g.url?.split('/').pop() || `cc_${collected.length}`,
+            white: g.white?.username || 'White',
+            whiteRating: g.white?.rating ? String(g.white.rating) : '—',
+            black: g.black?.username || 'Black',
+            blackRating: g.black?.rating ? String(g.black.rating) : '—',
+            result,
+            date: g.end_time ? new Date(g.end_time * 1000).toISOString().slice(0, 10) : '',
+            opening: ecoMatch?.[1]?.replace(/-/g, ' ') || 'Chess.com Game',
+            speed: g.time_class || 'rapid',
+            url: g.url || '',
+            pgn: g.pgn,
+          });
+          if (collected.length >= maxGames) break;
+        }
+      }
+      return res.json({ platform: 'chesscom', username, games: collected });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to fetch player games.';
+      return res.status(502).json({ error: msg });
+    }
+  });
+
+  // Server-side AI Chess Voiceover TTS (Gemini 3.8 Flash Lite TTS)
+  app.post('/api/tts', async (req, res) => {
+    try {
+      if (!process.env.GEMINI_API_KEY) {
+        return res.status(503).json({
+          error: 'GEMINI_API_KEY is not configured in the server environment.',
+        });
+      }
+      const rawText = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+      if (!rawText) {
+        return res.status(400).json({ error: 'Text is required for speech synthesis.' });
+      }
+      const text = rawText.slice(0, 420);
+      const lang = req.body?.lang === 'ar' ? 'ar' : 'en';
+      const voiceName =
+        typeof req.body?.voiceName === 'string' && req.body.voiceName
+          ? req.body.voiceName
+          : lang === 'ar'
+          ? 'Charon'
+          : 'Fenrir';
+      const style =
+        typeof req.body?.style === 'string' && req.body.style
+          ? req.body.style
+          : lang === 'ar'
+          ? 'Clear, dramatic Arabic chess commentator with crisp pacing'
+          : 'Clear, engaging grandmaster chess commentator with crisp pacing';
+
+      const ttsAi = new GoogleGenAI({
+        apiKey: process.env.GEMINI_API_KEY,
+        apiVersion: 'v1beta',
+        httpOptions: {
+          headers: {
+            'User-Agent': 'aistudio-build',
+          },
+        },
+      });
+
+      const response = await ttsAi.models.generateContent({
+        model: 'gemini-3.8-flash-lite-tts',
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                text,
+                speechMetadata: { style },
+              } as { text: string; speechMetadata: { style: string } },
+            ],
+          },
+        ],
+        config: {
+          responseModalities: ['AUDIO'],
+          speechConfig: {
+            voiceConfig: {
+              prebuiltVoiceConfig: { voiceName },
+            },
+          },
+        },
+      });
+
+      const base64Audio = response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+      if (!base64Audio) {
+        return res.status(502).json({ error: 'TTS model returned no audio data.' });
+      }
+
+      return res.json({
+        audioBase64: base64Audio,
+        mimeType: 'audio/wav',
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'TTS generation failed.';
+      return res.status(502).json({ error: msg });
+    }
+  });
+
+async function saveSessionMeta(session: RenderSession) {
+  await fsp.writeFile(
+    path.join(session.dir, 'meta.json'),
+    JSON.stringify({
+      id: session.id,
+      fps: session.fps,
+      width: session.width,
+      height: session.height,
+      quality: session.quality,
+      hasAudio: session.hasAudio,
+      frameCount: session.frameCount,
+      createdAt: session.createdAt,
+    })
+  );
+}
+
+async function getSession(id: string): Promise<RenderSession | null> {
+  if (!/^[a-zA-Z0-9_-]{8,80}$/.test(id)) return null;
+  const existing = sessions.get(id);
+  if (existing) return existing;
+  const dir = path.join(RENDER_ROOT, id);
+  try {
+    const raw = await fsp.readFile(path.join(dir, 'meta.json'), 'utf8');
+    const parsed = JSON.parse(raw) as Omit<RenderSession, 'dir'>;
+    const restored: RenderSession = { ...parsed, dir };
+    sessions.set(id, restored);
+    return restored;
+  } catch {
+    return null;
+  }
+}
+
+  // Server-side FFmpeg render session start
+  app.post('/api/video/session/start', async (req, res) => {
+    try {
+      cleanupOldSessions();
+      const fps = Math.min(60, Math.max(15, Number(req.body?.fps) || 30));
+      const width = Math.min(1920, Math.max(360, Number(req.body?.width) || 1280));
+      const height = Math.min(1920, Math.max(360, Number(req.body?.height) || 720));
+      const rawQuality = req.body?.quality;
+      const quality: RenderSession['quality'] =
+        rawQuality === 'fast' || rawQuality === 'high' ? rawQuality : 'standard';
+
+      const id = crypto.randomUUID();
+      const dir = path.join(RENDER_ROOT, id);
+      await fsp.mkdir(dir, { recursive: true });
+
+      const session: RenderSession = {
+        id,
+        dir,
+        fps,
+        width,
+        height,
+        quality,
+        hasAudio: false,
+        frameCount: 0,
+        createdAt: Date.now(),
+      };
+      sessions.set(id, session);
+      await saveSessionMeta(session);
+
+      res.json({ sessionId: id });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to create render session.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // Upload a single rendered JPEG frame
+  app.post(
+    '/api/video/session/:id/frame',
+    express.raw({ type: ['image/jpeg', 'image/png', 'application/octet-stream'], limit: '15mb' }),
+    async (req, res) => {
+      const session = await getSession(req.params.id);
+      if (!session) {
+        return res.status(404).json({ error: 'Render session not found.' });
+      }
+      const index = Number(req.query.index);
+      if (!Number.isInteger(index) || index < 0 || index > 200000) {
+        return res.status(400).json({ error: 'Invalid frame index.' });
+      }
+      const buf = req.body as Buffer;
+      if (!Buffer.isBuffer(buf) || buf.length === 0) {
+        return res.status(400).json({ error: 'Empty frame payload.' });
+      }
+      const padded = String(index).padStart(6, '0');
+      const framePath = path.join(session.dir, `frame_${padded}.jpg`);
+      await fsp.writeFile(framePath, buf);
+      session.frameCount = Math.max(session.frameCount, index + 1);
+      res.json({ ok: true, index });
+    }
+  );
+
+  // Batch upload multiple JPEG frames in one binary HTTP request:
+  // Header: uint32LE startIndex, uint32LE count, followed by `count` entries of [uint32LE len, bytes...]
+  app.post(
+    '/api/video/session/:id/frames',
+    express.raw({ type: ['application/octet-stream'], limit: '40mb' }),
+    async (req, res) => {
+      try {
+        const session = await getSession(req.params.id);
+        if (!session) {
+          return res.status(404).json({ error: 'Render session not found.' });
+        }
+        const buf = req.body as Buffer;
+        if (!Buffer.isBuffer(buf) || buf.length < 8) {
+          return res.status(400).json({ error: 'Invalid frame batch payload.' });
+        }
+        const startIndex = buf.readUInt32LE(0);
+        const count = buf.readUInt32LE(4);
+        if (count === 0 || count > 200 || startIndex + count > 200000) {
+          return res.status(400).json({ error: 'Invalid batch header range.' });
+        }
+
+        let offset = 8;
+        const writes: Promise<void>[] = [];
+        for (let i = 0; i < count; i++) {
+          if (offset + 4 > buf.length) {
+            return res.status(400).json({ error: 'Truncated frame batch length.' });
+          }
+          const frameLen = buf.readUInt32LE(offset);
+          offset += 4;
+          if (frameLen === 0 || offset + frameLen > buf.length) {
+            return res.status(400).json({ error: 'Truncated frame bytes in batch.' });
+          }
+          const frameIndex = startIndex + i;
+          const padded = String(frameIndex).padStart(6, '0');
+          const framePath = path.join(session.dir, `frame_${padded}.jpg`);
+          const slice = buf.subarray(offset, offset + frameLen);
+          offset += frameLen;
+          writes.push(fsp.writeFile(framePath, slice));
+        }
+
+        await Promise.all(writes);
+        session.frameCount = Math.max(session.frameCount, startIndex + count);
+        res.json({ ok: true, startIndex, count });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : 'Batch upload error.';
+        res.status(500).json({ error: msg });
+      }
+    }
+  );
+
+  // Upload mixed WAV audio track
+  app.post(
+    '/api/video/session/:id/audio',
+    express.raw({ type: ['audio/wav', 'audio/wave', 'application/octet-stream'], limit: '150mb' }),
+    async (req, res) => {
+      const session = await getSession(req.params.id);
+      if (!session) {
+        return res.status(404).json({ error: 'Render session not found.' });
+      }
+      const buf = req.body as Buffer;
+      if (!Buffer.isBuffer(buf) || buf.length < 44) {
+        return res.status(400).json({ error: 'Invalid WAV audio payload.' });
+      }
+      await fsp.writeFile(path.join(session.dir, 'audio.wav'), buf);
+      session.hasAudio = true;
+      await saveSessionMeta(session);
+      res.json({ ok: true });
+    }
+  );
+
+  // Encode frames + WAV into MP4 via FFmpeg libx264 + AAC
+  app.post('/api/video/session/:id/encode', async (req, res) => {
+    const session = await getSession(req.params.id);
+    if (!session) {
+      return res.status(404).json({ error: 'Render session not found.' });
+    }
+    if (session.frameCount === 0) {
+      const files = await fsp.readdir(session.dir).catch(() => []);
+      const jpgCount = files.filter((f) => f.startsWith('frame_') && f.endsWith('.jpg')).length;
+      if (jpgCount === 0) {
+        return res.status(400).json({ error: 'No frames uploaded for encoding.' });
+      }
+      session.frameCount = jpgCount;
+    }
+
+    const outPath = path.join(session.dir, 'output.mp4');
+    const args: string[] = [
+      '-y',
+      '-framerate',
+      String(session.fps),
+      '-i',
+      path.join(session.dir, 'frame_%06d.jpg'),
+    ];
+
+    if (session.hasAudio) {
+      args.push('-i', path.join(session.dir, 'audio.wav'));
+    }
+
+    const ffPreset =
+      session.quality === 'fast' ? 'veryfast' : session.quality === 'high' ? 'slow' : 'fast';
+    const ffCrf = session.quality === 'fast' ? '23' : session.quality === 'high' ? '14' : '18';
+    const audioBitrate =
+      session.quality === 'fast' ? '128k' : session.quality === 'high' ? '256k' : '192k';
+
+    args.push(
+      '-c:v',
+      'libx264',
+      '-preset',
+      ffPreset,
+      '-crf',
+      ffCrf,
+      '-pix_fmt',
+      'yuv420p',
+      '-vf',
+      `scale=${session.width}:${session.height}:flags=lanczos`
+    );
+
+    if (session.hasAudio) {
+      args.push('-c:a', 'aac', '-b:a', audioBitrate, '-shortest');
+    }
+
+    args.push('-movflags', '+faststart', outPath);
+
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const ff = spawn('/usr/bin/ffmpeg', args);
+        let stderr = '';
+        ff.stderr.on('data', (chunk) => {
+          stderr += String(chunk);
+        });
+        ff.on('error', (err) => reject(err));
+        ff.on('close', (code) => {
+          if (code === 0) resolve();
+          else reject(new Error(`FFmpeg exited with code ${code}: ${stderr.slice(-400)}`));
+        });
+      });
+
+      const stat = await fsp.stat(outPath);
+      res.setHeader('Content-Type', 'video/mp4');
+      res.setHeader('Content-Length', String(stat.size));
+      const stream = fs.createReadStream(outPath);
+      stream.pipe(res);
+      stream.on('close', () => {
+        sessions.delete(session.id);
+        fsp.rm(session.dir, { recursive: true, force: true }).catch(() => {});
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'FFmpeg encoding failed.';
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // Cancel / clean up session
+  app.delete('/api/video/session/:id', async (req, res) => {
+    const session = sessions.get(req.params.id);
+    if (session) {
+      sessions.delete(session.id);
+      await fsp.rm(session.dir, { recursive: true, force: true }).catch(() => {});
+    }
+    res.json({ ok: true });
+  });
+
+  // Vite dev middleware or static dist serving
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(__dirname, 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
+    console.log(`SilentMate server listening on http://localhost:${PORT}`);
+  });
+  httpServer.keepAliveTimeout = 65_000;
+  httpServer.headersTimeout = 66_000;
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start SilentMate server:', err);
+  process.exit(1);
+});
