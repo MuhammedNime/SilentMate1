@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import { Download, Edit3, Film, Play, Share2, Trash2, FolderOpen } from 'lucide-react';
 import type { Translations } from '../i18n/translations';
+import { saveAndShareBlob } from '../services/androidNativeService';
 import type { Language, VideoProject } from '../types/chess';
 
 interface VideoLibraryProps {
@@ -28,36 +29,35 @@ export const VideoLibrary: React.FC<VideoLibraryProps> = ({
   const [draftName, setDraftName] = useState('');
   const [shareStatus, setShareStatus] = useState<string | null>(null);
 
-  const handleDownload = (proj: VideoProject) => {
+  const handleDownload = async (proj: VideoProject) => {
     if (!proj.mp4Blob) return;
-    const url = URL.createObjectURL(proj.mp4Blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${proj.name.replace(/[^a-zA-Z0-9\u0600-\u06FF_-]+/g, '_')}.mp4`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    const res = await saveAndShareBlob({
+      blob: proj.mp4Blob,
+      filename: `${proj.name}.mp4`,
+      mimeType: 'video/mp4',
+      title: proj.name,
+      shareImmediately: false,
+    });
+    if (res.method === 'native-saved') {
+      setShareStatus(lang === 'ar' ? `تم حفظ الفيديو في ${res.path}` : `Saved MP4 to ${res.path}`);
+      setTimeout(() => setShareStatus(null), 2600);
+    }
   };
 
   const handleShare = async (proj: VideoProject) => {
     if (!proj.mp4Blob) return;
-    try {
-      const file = new File([proj.mp4Blob], `${proj.name}.mp4`, { type: 'video/mp4' });
-      if (navigator.share && navigator.canShare?.({ files: [file] })) {
-        await navigator.share({
-          title: proj.name,
-          text: `${proj.game.title} — Created with SilentMate`,
-          files: [file],
-        });
-        return;
-      }
-    } catch {
-      // Fallback to download
+    const res = await saveAndShareBlob({
+      blob: proj.mp4Blob,
+      filename: `${proj.name}.mp4`,
+      mimeType: 'video/mp4',
+      title: proj.name,
+      text: `${proj.game.title} — Created with SilentMate`,
+      shareImmediately: true,
+    });
+    if (res.method === 'web-download') {
+      setShareStatus(lang === 'ar' ? 'تم تنزيل الفيديو للمشاركة' : 'Downloaded MP4 for sharing');
+      setTimeout(() => setShareStatus(null), 2200);
     }
-    handleDownload(proj);
-    setShareStatus(lang === 'ar' ? 'تم تنزيل الفيديو للمشاركة' : 'Downloaded MP4 for sharing');
-    setTimeout(() => setShareStatus(null), 2200);
   };
 
   return (

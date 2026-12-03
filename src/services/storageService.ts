@@ -35,6 +35,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   stockfishDepth: 12,
   stockfishMultiPv: 3,
   encoderPreference: 'auto',
+  hapticsEnabled: true,
 };
 
 let dbPromise: Promise<IDBPDatabase<ZigraxDB>> | null = null;

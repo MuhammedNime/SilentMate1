@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   Clapperboard,
   Cpu,
@@ -7,6 +7,7 @@ import {
   FolderKanban,
   Globe,
   Home,
+  LayoutGrid,
   LayoutTemplate,
   Menu,
   Settings,
@@ -28,6 +29,13 @@ import { OfflineIndicator } from './components/OfflineIndicator';
 import { CURATED_GAMES } from './data/masterGames';
 import { createSettingsFromTemplate } from './data/themesAndTemplates';
 import { TRANSLATIONS } from './i18n/translations';
+import {
+  exitNativeApp,
+  initAndroidShell,
+  registerAndroidBackButton,
+  setGlobalHapticsEnabled,
+  triggerHaptic,
+} from './services/androidNativeService';
 import { parsePgnOrFen } from './services/chessService';
 import {
   DEFAULT_APP_SETTINGS,
@@ -74,22 +82,64 @@ export default function App() {
   const [projects, setProjects] = useState<VideoProject[]>([]);
   const [savedGames, setSavedGames] = useState<SavedGame[]>([]);
   const [previewProject, setPreviewProject] = useState<VideoProject | null>(null);
+  const [navHistory, setNavHistory] = useState<NavSection[]>([]);
+  const [exitToast, setExitToast] = useState(false);
+  const lastBackPressRef = useRef<number>(0);
 
   const lang = appSettings.language;
   const t = TRANSLATIONS[lang];
 
-  // Hydrate IndexedDB on boot
+  // Hydrate IndexedDB & initialize native Android shell on boot
   useEffect(() => {
+    initAndroidShell().catch(() => {});
     loadAppSettings().then((loaded) => setAppSettings(loaded));
     getAllProjects().then((list) => setProjects(list));
     getAllSavedGames().then((list) => setSavedGames(list));
   }, []);
+
+  // Sync haptics preference globally
+  useEffect(() => {
+    setGlobalHapticsEnabled(appSettings.hapticsEnabled !== false);
+  }, [appSettings.hapticsEnabled]);
 
   // Sync HTML lang & RTL direction
   useEffect(() => {
     document.documentElement.lang = lang;
     document.documentElement.dir = lang === 'ar' ? 'rtl' : 'ltr';
   }, [lang]);
+
+  // Native Android hardware Back button handling
+  useEffect(() => {
+    return registerAndroidBackButton(() => {
+      if (previewProject) {
+        setPreviewProject(null);
+        return;
+      }
+      if (mobileMenuOpen) {
+        setMobileMenuOpen(false);
+        return;
+      }
+      if (navHistory.length > 0) {
+        const previous = navHistory[navHistory.length - 1];
+        setNavHistory((prev) => prev.slice(0, -1));
+        setNav(previous);
+        return;
+      }
+      if (nav !== 'dashboard') {
+        setNav('dashboard');
+        return;
+      }
+      const now = Date.now();
+      if (now - lastBackPressRef.current < 2000) {
+        exitNativeApp();
+      } else {
+        lastBackPressRef.current = now;
+        setExitToast(true);
+        triggerHaptic('tap').catch(() => {});
+        setTimeout(() => setExitToast(false), 2000);
+      }
+    });
+  }, [previewProject, mobileMenuOpen, navHistory, nav]);
 
   const handleUpdateAppSettings = (next: AppSettings) => {
     setAppSettings(next);
@@ -172,6 +222,10 @@ export default function App() {
   ];
 
   const navigateTo = (section: NavSection) => {
+    if (section !== nav) {
+      setNavHistory((prev) => [...prev.slice(-8), nav]);
+      triggerHaptic('tap').catch(() => {});
+    }
     setNav(section);
     setMobileMenuOpen(false);
   };
@@ -340,7 +394,7 @@ export default function App() {
         )}
 
         {/* Main Workspace Content */}
-        <main className="flex-1 min-w-0 p-4 sm:p-6 lg:p-8 max-w-[1440px] mx-auto w-full">
+        <main className="flex-1 min-w-0 p-4 pb-24 sm:p-6 sm:pb-24 md:pb-8 lg:p-8 max-w-[1440px] mx-auto w-full">
           {nav === 'dashboard' && (
             <HomeDashboard
               t={t}
@@ -489,9 +543,72 @@ export default function App() {
         </main>
       </div>
 
+      {/* Mobile / Android Bottom Navigation Bar */}
+      <nav
+        aria-label="Mobile Navigation"
+        className="md:hidden fixed bottom-0 inset-x-0 z-30 border-t border-white/10 bg-[#0B0D11]/95 backdrop-blur-lg pb-[env(safe-area-inset-bottom)]"
+      >
+        <div className="grid grid-cols-5 h-16 max-w-lg mx-auto">
+          {(
+            [
+              ['dashboard', t.nav.dashboard, Home],
+              ['studio', t.nav.studio, Clapperboard],
+              ['analyze', t.nav.analyze, Cpu],
+              ['videos', t.nav.videos, Film],
+            ] as Array<[NavSection, string, React.ComponentType<{ className?: string }>]>
+          ).map(([id, label, Icon]) => {
+            const active = nav === id && !mobileMenuOpen;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => navigateTo(id)}
+                className={`relative flex flex-col items-center justify-center gap-1 px-1 transition-colors cursor-pointer ${
+                  active ? 'text-[#D4A853]' : 'text-gray-400 hover:text-gray-200'
+                }`}
+              >
+                {active && (
+                  <span className="absolute top-0 w-8 h-0.5 rounded-full bg-[#D4A853]" />
+                )}
+                <Icon className="w-5 h-5" />
+                <span className="text-[10px] font-semibold truncate max-w-full">{label}</span>
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            onClick={() => {
+              triggerHaptic('tap').catch(() => {});
+              setMobileMenuOpen((v) => !v);
+            }}
+            className={`relative flex flex-col items-center justify-center gap-1 px-1 transition-colors cursor-pointer ${
+              mobileMenuOpen || ['import', 'templates', 'games', 'tools', 'settings'].includes(nav)
+                ? 'text-[#D4A853]'
+                : 'text-gray-400 hover:text-gray-200'
+            }`}
+          >
+            {(mobileMenuOpen || ['import', 'templates', 'games', 'tools', 'settings'].includes(nav)) && (
+              <span className="absolute top-0 w-8 h-0.5 rounded-full bg-[#D4A853]" />
+            )}
+            <LayoutGrid className="w-5 h-5" />
+            <span className="text-[10px] font-semibold truncate max-w-full">
+              {lang === 'ar' ? 'المزيد' : 'More'}
+            </span>
+          </button>
+        </div>
+      </nav>
+
+      {/* Android Double-Back Exit Toast */}
+      {exitToast && (
+        <div className="fixed bottom-20 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full bg-[#181C26] border border-white/15 text-xs font-medium text-white shadow-xl">
+          {lang === 'ar' ? 'اضغط مرة أخرى للخروج من التطبيق' : 'Press back again to exit'}
+        </div>
+      )}
+
       {/* Rendered MP4 Video Player Modal */}
       <VideoPlayerModal
         t={t}
+        lang={lang}
         project={previewProject}
         onClose={() => setPreviewProject(null)}
       />

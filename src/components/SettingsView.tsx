@@ -1,7 +1,8 @@
 import React, { useState } from 'react';
-import { Check, Trash2 } from 'lucide-react';
+import { Check, Smartphone, Trash2 } from 'lucide-react';
 import { BOARD_THEMES, PIECE_THEMES } from '../data/themesAndTemplates';
 import type { Translations } from '../i18n/translations';
+import { isNativeAndroid, triggerHaptic } from '../services/androidNativeService';
 import type { AppSettings, EncoderPreference, Language } from '../types/chess';
 
 interface SettingsViewProps {
@@ -190,6 +191,46 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             ))}
           </div>
         </div>
+      </section>
+
+      {/* Android & Mobile Experience */}
+      <section className="rounded-2xl border border-white/10 bg-[#12151C] p-5 flex items-center justify-between gap-4">
+        <div className="flex items-start gap-3">
+          <div className="p-2.5 rounded-xl bg-[#D4A853]/15 text-[#D4A853] shrink-0">
+            <Smartphone className="w-5 h-5" />
+          </div>
+          <div>
+            <h2 className="text-sm font-bold text-white">
+              {lang === 'ar' ? 'الاهتزاز اللمسي وتجربة أندرويد' : 'Android Haptic Feedback'}
+            </h2>
+            <p className="text-xs text-gray-400 mt-0.5">
+              {lang === 'ar'
+                ? `اهتزاز خفيف عند تحريك القطع والتصدير (${isNativeAndroid() ? 'تطبيق أندرويد' : 'متصفح / PWA'})`
+                : `Tactile vibration on board moves, captures, and export (${isNativeAndroid() ? 'Native Android' : 'Web / PWA'})`}
+            </p>
+          </div>
+        </div>
+        <button
+          type="button"
+          role="switch"
+          aria-checked={settings.hapticsEnabled !== false}
+          onClick={() => {
+            const nextVal = settings.hapticsEnabled === false;
+            patch({ hapticsEnabled: nextVal });
+            if (nextVal) {
+              triggerHaptic('capture', true).catch(() => {});
+            }
+          }}
+          className={`relative w-12 h-7 rounded-full transition-colors cursor-pointer shrink-0 ${
+            settings.hapticsEnabled !== false ? 'bg-[#D4A853]' : 'bg-white/15'
+          }`}
+        >
+          <span
+            className={`absolute top-1 left-1 w-5 h-5 rounded-full bg-[#0B0D11] transition-transform ${
+              settings.hapticsEnabled !== false ? 'translate-x-5' : 'translate-x-0'
+            }`}
+          />
+        </button>
       </section>
 
       {/* Local Storage */}

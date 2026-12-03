@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Chess, type Square } from 'chess.js';
 import { BOARD_THEMES } from '../data/themesAndTemplates';
+import { triggerHaptic } from '../services/androidNativeService';
 import type { ArrowColor, BoardArrow, BoardThemeId, PieceThemeId } from '../types/chess';
 import { PieceSvg } from './PieceSvg';
 
@@ -118,10 +119,13 @@ export const InteractiveChessboard: React.FC<InteractiveChessboardProps> = ({
 
     const needsPromotion = matching.some((m) => Boolean(m.promotion));
     if (needsPromotion) {
+      triggerHaptic('tap').catch(() => {});
       setPendingPromotion({ from, to, color: chess.turn() });
       return true;
     }
 
+    const played = matching[0];
+    triggerHaptic(played?.san.includes('+') || played?.san.includes('#') ? 'check' : played?.captured ? 'capture' : 'move').catch(() => {});
     onMove({ from, to });
     setSelectedSquare(null);
     return true;
@@ -432,6 +436,7 @@ export const InteractiveChessboard: React.FC<InteractiveChessboardProps> = ({
                   key={promo}
                   type="button"
                   onClick={() => {
+                    triggerHaptic('capture').catch(() => {});
                     onMove?.({
                       from: pendingPromotion.from,
                       to: pendingPromotion.to,

@@ -20,6 +20,13 @@
     background-color: var(--bg-canvas);
     color: var(--text-primary);
     color-scheme: dark;
+    -webkit-tap-highlight-color: transparent;
+    overscroll-behavior-y: contain;
+  }
+
+  button, a, [role="button"] {
+    touch-action: manipulation;
+    -webkit-tap-highlight-color: transparent;
   }
 
   html[dir="rtl"] {

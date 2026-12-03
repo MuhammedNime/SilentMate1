@@ -10,6 +10,21 @@ const config: CapacitorConfig = {
   android: {
     backgroundColor: '#0B0D11',
   },
+  plugins: {
+    SplashScreen: {
+      launchShowDuration: 600,
+      launchAutoHide: false,
+      backgroundColor: '#0B0D11',
+      showSpinner: false,
+      splashFullScreen: false,
+      splashImmersive: false,
+    },
+    StatusBar: {
+      overlaysWebView: false,
+      style: 'DARK',
+      backgroundColor: '#0B0D11',
+    },
+  },
 };
 
 export default config;

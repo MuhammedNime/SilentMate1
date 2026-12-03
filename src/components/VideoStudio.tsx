@@ -41,6 +41,7 @@ import {
 } from '../data/themesAndTemplates';
 import { VIRAL_TRAPS, buildPlaylistFromTraps } from '../data/viralTraps';
 import type { Translations } from '../i18n/translations';
+import { saveAndShareBlob, triggerHaptic } from '../services/androidNativeService';
 import { playLiveMoveSound, playVoiceoverClipBase64 } from '../services/audioMixerService';
 import {
   autoDirectPlaylistItems,
@@ -776,6 +777,7 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
 
       onProjectSaved(project);
       setRenderedProject(project);
+      triggerHaptic('success').catch(() => {});
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Video generation failed.';
       if (msg !== 'Render cancelled') {
@@ -787,14 +789,13 @@ export const VideoStudio: React.FC<VideoStudioProps> = ({
 
   const handleDownloadMp4 = (proj: VideoProject) => {
     if (!proj.mp4Blob) return;
-    const url = URL.createObjectURL(proj.mp4Blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${proj.name.replace(/[^a-zA-Z0-9\u0600-\u06FF_-]+/g, '_')}.mp4`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 5000);
+    saveAndShareBlob({
+      blob: proj.mp4Blob,
+      filename: `${proj.name}.mp4`,
+      mimeType: 'video/mp4',
+      title: proj.name,
+      shareImmediately: false,
+    }).catch(() => {});
   };
 
   const buildSeededPlaylist = (): PlaylistGameItem[] => {

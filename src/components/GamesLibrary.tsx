@@ -1,6 +1,7 @@
 import React, { useMemo, useState } from 'react';
 import { Clapperboard, Cpu, Download, FolderKanban, Search, Trash2 } from 'lucide-react';
 import type { Translations } from '../i18n/translations';
+import { saveTextFileNative } from '../services/androidNativeService';
 import type { Language, ParsedGame, SavedGame } from '../types/chess';
 
 interface GamesLibraryProps {
@@ -37,15 +38,11 @@ export const GamesLibrary: React.FC<GamesLibraryProps> = ({
   }, [games, query]);
 
   const downloadPgn = (saved: SavedGame) => {
-    const blob = new Blob([saved.game.pgn], { type: 'application/x-chess-pgn' });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `${saved.title.replace(/[^a-zA-Z0-9_-]+/g, '_')}.pgn`;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    setTimeout(() => URL.revokeObjectURL(url), 4000);
+    saveTextFileNative({
+      content: saved.game.pgn,
+      filename: `${saved.title}.pgn`,
+      title: saved.title,
+    }).catch(() => {});
   };
 
   return (

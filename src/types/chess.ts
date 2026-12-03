@@ -356,6 +356,7 @@ export interface AppSettings {
   stockfishDepth: number;
   stockfishMultiPv: number;
   encoderPreference: EncoderPreference;
+  hapticsEnabled?: boolean;
 }
 
 export interface RenderProgress {
